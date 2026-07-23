@@ -1,0 +1,7 @@
+schema_version = 1
+id = "JOB-SYNC-ISABELLE"
+adapter = "isabelle.v1"
+session_root = "proof:formal"
+session = "FAF7_Golden"
+timeout_seconds = 600
+memory_mb = 8192

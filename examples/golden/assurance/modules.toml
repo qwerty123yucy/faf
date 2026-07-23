@@ -1,0 +1,13 @@
+schema_version = 1
+
+[[modules]]
+id = "sync-contract"
+theories = ["proof:formal/Sync_Contract.thy"]
+public = ["Sync_Contract"]
+dependencies = []
+
+[[modules]]
+id = "sync-model"
+theories = ["proof:formal/Sync_Model.thy"]
+public = []
+dependencies = ["sync-contract"]

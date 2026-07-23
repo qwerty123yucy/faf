@@ -1,0 +1,4 @@
+session FAF7_Golden = HOL +
+  theories
+    Sync_Contract
+    Sync_Model

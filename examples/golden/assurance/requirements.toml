@@ -1,0 +1,32 @@
+schema_version = 1
+
+[[profiles]]
+id = "PROFILE-SYNC"
+source = "proof:requirements/BOUNDARY.md"
+
+[[subjects]]
+id = "SUBJECT-SYNC-PROTOCOL"
+source = "proof:requirements/BOUNDARY.md"
+repositories = []
+
+[[requirements]]
+id = "REQ-SYNC-ORIGINAL"
+level = "original"
+source = "proof:requirements/ORIGINAL.md"
+
+[[requirements]]
+id = "REQ-SYNC-PROJECT"
+level = "project"
+source = "proof:requirements/PROJECT.md"
+parent = "REQ-SYNC-ORIGINAL"
+profile = "PROFILE-SYNC"
+subject = "SUBJECT-SYNC-PROTOCOL"
+
+[[requirements]]
+id = "REQ-SYNC-FORMAL"
+level = "formal"
+source = "proof:requirements/PROJECT.md"
+parent = "REQ-SYNC-PROJECT"
+profile = "PROFILE-SYNC"
+subject = "SUBJECT-SYNC-PROTOCOL"
+target = "formal"

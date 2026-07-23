@@ -1,0 +1,10 @@
+schema_version = 1
+
+[[claims]]
+id = "CLAIM-SYNC-FORMAL"
+module = "sync-model"
+requirement = "REQ-SYNC-FORMAL"
+outcome = "proved"
+summary = "Returning from the abstract synchronous call implies completion by every target CPU."
+evidence = "JOB-SYNC-ISABELLE"
+proof = { theory = "Sync_Model", theorem = "strict_sync_return" }

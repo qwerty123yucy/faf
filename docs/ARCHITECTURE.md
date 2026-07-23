@@ -1,0 +1,47 @@
+# Architecture
+
+FAF 7 uses five source manifest kinds: baseline, requirements, modules, claims, and typed jobs. Generated
+contracts, receipts, logs, and bundles remain outside the proof repository. There is no legacy reader,
+generic entity graph, user-defined executor, model registry, or workflow state machine.
+
+The command path is deliberately linear:
+
+1. capture clean repository commits and trees from the bootstrap baseline;
+2. materialize exact Git blobs without archive attributes or ambient files;
+3. parse and validate the project only from that immutable candidate;
+4. freeze the active semantic closure into a canonical contract;
+5. independently reconstruct and validate the serialized contract;
+6. execute built-in adapters in bubblewrap;
+7. validate typed receipts and the immediate release transition;
+8. emit an immutable bundle for external acceptance.
+
+The source loader provides authoring diagnostics. The pure contract validator does not trust its
+conclusions: it reconstructs active requirement lineage, governed projection, modules, claims, jobs,
+anchors, and trust-policy hashes from the serialized object. This is the intentional semantic
+duplication; other layers stay procedural.
+
+The Isabelle adapter builds with proofs enabled and theory/standard-proof export enabled. The audit is
+an external Scala program from the trusted core reading exports produced by Pure's pre-registered
+presentation hook. Candidate ML cannot replace that already registered hook. The receipt binds the
+actual theorem, proposition, proof derivation digest, dependency names, oracle status, and local source
+closure. Unreadable proof exports, oracles, missing anchors, undeclared local theories, or changed theory
+hashes fail the job.
+
+Candidate assurance theories may not embed Isabelle/ML, setup hooks, custom method implementations,
+syntax-translation code, or oracles. This keeps executable extensions in the reviewed toolchain rather
+than treating proof-source code as part of the kernel TCB. The export audit remains a second line of
+defense.
+
+Modules own theories, not people or generic entities. Direct cross-module imports require an explicit
+acyclic dependency and a public provider theory. Isabelle transitive imports are not hidden, so public
+theories should be small semantic contracts; this convention is guidance rather than a second module
+system.
+
+The installed `faf7` Python package is the versioned trusted core. Its code manifest is checked at
+runtime and its digest is recorded in new contracts. The full source release, including documentation,
+examples, and tests, has a separate distribution manifest. Historical parent bundles are validated
+against their recorded core identity structurally, while newly accepted bundles must match the running
+core exactly.
+
+FAF 7.0 intentionally has no C adapter. A C claim can bind implementation commits and retain proved
+formal facts, but cannot be promoted by a hand-written model or an unverifiable fidelity declaration.
