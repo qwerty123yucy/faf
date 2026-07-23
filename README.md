@@ -4,9 +4,10 @@ FAF 7 binds approved intent, committed source, kernel evidence, and an immutable
 a deliberately small orchestration framework: no legacy schema, arbitrary shell evidence, generic
 assurance graph, model-fidelity registry, or hidden compatibility layer.
 
-Version `7.0.1` keeps the release boundary unchanged while making Isabelle execution adaptive to the
-available CPU set. It records the exact invocation as opaque log evidence and scales the cumulative CPU
-limit for parallel builds; receipt schema and claim semantics remain unchanged.
+Version `7.0.2` keeps the release boundary unchanged while replacing Isabelle's non-scalable full
+standard-proof export with a trusted child-session audit of the contracted theorem anchors. Temporary
+Isabelle databases and heaps are discarded after audit; receipt schema and claim semantics remain
+unchanged.
 
 ## Read first
 
@@ -36,9 +37,10 @@ Trust policies, contracts, receipts, logs, and bundles stay outside the proof so
 
 ## Release capability
 
-`isabelle.v1` builds with proofs enabled inside a networkless, read-only-source bubblewrap sandbox and
-audits Pure theory exports outside candidate ML. The release test covers a valid theorem, a blocked C
-claim with an established formal theorem, and rejection of an oracle-backed theorem.
+`isabelle.v1` builds with proofs enabled inside a networkless, read-only-source bubblewrap sandbox. A
+trusted generated child session reads kernel theorem metadata after candidate ML has been excluded. The
+release test covers a valid theorem, a blocked C claim with an established formal theorem, and rejection
+of an oracle hidden behind a theorem dependency.
 
 FAF 7.0 has no C semantics/refinement adapter. It binds implementation commits for C-target work but
 does not claim that an Isabelle model equals the C program. Such claims remain `blocked`; faithful C

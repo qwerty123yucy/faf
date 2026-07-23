@@ -6,6 +6,7 @@ import base64
 import hashlib
 import os
 import shlex
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -15,95 +16,99 @@ from .receipt import verify_receipt
 from .runner import BubblewrapRunner, bwrap_identity
 
 
-def _audit_scala() -> str:
-    """Trusted post-build audit over Pure's pre-registered theory exports."""
-
-    return r'''import isabelle.*
-import java.nio.charset.StandardCharsets
-import java.nio.file.{Files, Paths}
-import java.security.MessageDigest
-
-object FAF7_Audit {
-
-def decode(value: String): String =
-  new String(java.util.Base64.getDecoder.decode(value), StandardCharsets.UTF_8)
-
-def encode(value: String): String =
-  java.util.Base64.getEncoder.encodeToString(value.getBytes(StandardCharsets.UTF_8))
-
-def sha256(value: String): String =
-  MessageDigest.getInstance("SHA-256")
-    .digest(value.getBytes(StandardCharsets.UTF_8))
-    .map(byte => f"${byte & 0xff}%02x").mkString
-
-def oracleNames(proof: Term.Proof): List[String] = proof match {
-  case Term.Oracle(name, _, _) => List(name)
-  case Term.Abst(_, _, body) => oracleNames(body)
-  case Term.AbsP(_, _, body) => oracleNames(body)
-  case Term.Appt(fun, _) => oracleNames(fun)
-  case Term.AppP(fun, arg) => oracleNames(fun) ::: oracleNames(arg)
-  case _ => Nil
-}
-
-def main(args: Array[String]): Unit = {
-if (args.length != 3) error("usage: AUDIT.scala SESSION SPEC OUTPUT")
-val session = args(0)
-val specs = Files.readString(Paths.get(args(1)), StandardCharsets.UTF_8)
-  .linesIterator.filter(_.nonEmpty).toList.map { line =>
-    line.split("\t", -1).toList match {
-      case List(id, theory, theorem) => (decode(id), decode(theory), decode(theorem))
-      case _ => error("malformed FAF7 audit specification")
-    }
-  }
-val store = Store(Options.init())
-val rows = using(Export.open_session_context0(store, session)) { context =>
-  val available = Export_Theory.theory_names(context)
-  specs.map { case (id, expectedTheory, theoremName) =>
-    val theoryNames = available.filter(name =>
-      name == expectedTheory || name.endsWith("." + expectedTheory))
-    if (theoryNames.length != 1)
-      error("missing or ambiguous theory " + expectedTheory)
-    val actualTheory = theoryNames.head
-    val theory = try Export_Theory.read_theory(context.theory(actualTheory))
-      catch {
-        case _: XML.XML_Body =>
-          error("unreadable standard proof export in " + actualTheory)
-      }
-    val qualified = expectedTheory + "." + theoremName
-    val acceptedNames = Set(qualified, actualTheory + "." + theoremName)
-    val matches = theory.thms.filter(entity => acceptedNames.contains(entity.name))
-    if (matches.length != 1) error("missing or ambiguous theorem " + qualified)
-    val content = matches.head.the_content
-    val proposition = content.prop.term.toString
-    val dependencies = content.deps.map(_.print).distinct.sorted
-    val oracles = oracleNames(content.proof).distinct.sorted
-    if (content.proof == Term.MinProof) error("missing exported proof for " + qualified)
-    val derivation = sha256(
-      proposition + "\u0000" + dependencies.mkString("\n") +
-      "\u0000" + content.proof.toString)
-    List(
-      encode(id), encode(expectedTheory), encode(qualified), encode(actualTheory),
-      encode(proposition), encode(oracles.mkString("\n")),
-      encode(dependencies.mkString("\n")), derivation
-    ).mkString("\t")
-  }
-}
-Files.writeString(
-  Paths.get(args(2)), rows.mkString("\n") + "\n", StandardCharsets.UTF_8)
-}
-}
-'''
+AUDIT_SESSION = "FAF7_Isabelle_Audit"
+AUDIT_THEORY = "FAF7_Isabelle_Audit"
 
 
-def _audit_spec(anchors: list[dict[str, str]]) -> str:
-    return "".join(
-        "\t".join(
-            base64.b64encode(value.encode("utf-8")).decode("ascii")
+def _isabelle_quote(value: str) -> str:
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _encoded(value: str) -> str:
+    return base64.b64encode(value.encode("utf-8")).decode("ascii")
+
+
+def _audit_root(parent_session: str) -> str:
+    return (
+        f"session {_isabelle_quote(AUDIT_SESSION)} = "
+        f"{_isabelle_quote(parent_session)} +\n"
+        "  theories\n"
+        f"    {_isabelle_quote(AUDIT_THEORY)}\n"
+    )
+
+
+def _audit_theory(parent_session: str, anchors: list[dict[str, str]]) -> str:
+    imports = sorted(
+        {
+            _isabelle_quote(f"{parent_session}.{anchor['theory']}")
+            for anchor in anchors
+        }
+    )
+    specifications = ",\n     ".join(
+        "("
+        + ", ".join(
+            _isabelle_quote(_encoded(value))
             for value in (anchor["id"], anchor["theory"], anchor["theorem"])
         )
-        + "\n"
+        + ")"
         for anchor in anchors
     )
+    session = _isabelle_quote(_encoded(parent_session))
+    return f'''theory {AUDIT_THEORY}
+  imports {" ".join(imports)}
+begin
+
+ML \\<open>
+fun decode value = value |> Bytes.string |> Base64.decode |> Bytes.content;
+fun encode value = value |> Bytes.string |> Base64.encode |> Bytes.content;
+
+val parent_session = decode {session};
+val specifications =
+  [{specifications}]
+  |> map (fn (ident, theory_name, theorem_name) =>
+      (decode ident, decode theory_name, decode theorem_name));
+
+fun audit_anchor (ident, expected_theory, theorem_name) =
+  let
+    val thy = Thy_Info.get_theory (parent_session ^ "." ^ expected_theory);
+    val qualified = expected_theory ^ "." ^ theorem_name;
+    val thm = Global_Theory.get_thm thy qualified;
+    val actual_theory = Thm.theory_name {{long = true}} thm;
+    val proposition =
+      Syntax.string_of_term_global thy (Thm.full_prop_of thm)
+      |> YXML.parse_body
+      |> XML.content_of;
+    val dependencies =
+      Thm_Deps.thm_deps thy [thm]
+      |> map (Thm_Name.print o #2)
+      |> distinct (op =)
+      |> sort_strings;
+    val oracles =
+      Thm_Deps.all_oracles [thm]
+      |> map (fn ((name, _), _) => name)
+      |> distinct (op =)
+      |> sort_strings;
+    val derivation_identity =
+      (case Thm.derivation_id thm of
+        SOME {{serial, theory_name}} =>
+          theory_name ^ ":" ^ string_of_int serial ^ ":" ^
+          Thm_Name.print (Thm.derivation_name thm)
+      | NONE => error ("missing derivation identity for " ^ qualified));
+  in
+    map encode
+      [ident, expected_theory, qualified, actual_theory, proposition,
+       cat_lines oracles, cat_lines dependencies, derivation_identity]
+    |> space_implode "\\t"
+  end;
+
+val rows = map audit_anchor specifications;
+val _ =
+  File.write (Path.explode "/workspace/output/audit.tsv")
+    (cat_lines rows ^ "\\n");
+\\<close>
+
+end
+'''
 
 
 def _available_thread_count() -> int:
@@ -162,12 +167,16 @@ def _parse_audit(path: Path, expected: dict[str, dict[str, str]]) -> list[dict[s
         fields = line.split("\t")
         if len(fields) != 8:
             raise AssuranceError(f"malformed Isabelle audit line {number}")
-        ident, theory, lookup, actual, proposition, oracle_text, dependency_text = map(
-            _decode, fields[:7]
-        )
-        derivation = fields[7]
-        if len(derivation) != 64 or any(char not in "0123456789abcdef" for char in derivation):
-            raise AssuranceError(f"malformed Isabelle derivation digest on line {number}")
+        (
+            ident,
+            theory,
+            lookup,
+            actual,
+            proposition,
+            oracle_text,
+            dependency_text,
+            derivation_identity,
+        ) = map(_decode, fields)
         specification = expected.get(ident)
         if not specification:
             raise AssuranceError(f"Isabelle audit returned unknown anchor: {ident}")
@@ -185,7 +194,17 @@ def _parse_audit(path: Path, expected: dict[str, dict[str, str]]) -> list[dict[s
                 "qualified_theorem": lookup,
                 "proposition": proposition,
                 "proposition_sha256": hashlib.sha256(proposition.encode("utf-8")).hexdigest(),
-                "derivation_sha256": derivation,
+                "derivation_sha256": hashlib.sha256(
+                    "\0".join(
+                        (
+                            actual,
+                            proposition,
+                            oracle_text,
+                            dependency_text,
+                            derivation_identity,
+                        )
+                    ).encode("utf-8")
+                ).hexdigest(),
                 "skip_proof": any(name.endswith("skip_proof") for name in oracle_text.splitlines()),
                 "oracles": oracle_text.splitlines(),
                 "dependencies": dependency_text.splitlines(),
@@ -233,10 +252,11 @@ def run_isabelle_job(
     output.mkdir(parents=True, exist_ok=False)
     home.mkdir(parents=True, exist_ok=False)
     audit.mkdir(parents=True, exist_ok=False)
-    audit_script = audit / "FAF7_Audit.scala"
-    audit_script.write_text(_audit_scala(), encoding="utf-8")
-    (audit / "spec.tsv").write_text(
-        _audit_spec(list(job.get("anchors", []))), encoding="utf-8"
+    session = str(job["session"])
+    (audit / "ROOT").write_text(_audit_root(session), encoding="utf-8")
+    (audit / f"{AUDIT_THEORY}.thy").write_text(
+        _audit_theory(session, list(job.get("anchors", []))),
+        encoding="utf-8",
     )
     font_environment = _fontconfig(Path(trust_policy["toolchain_root"]), audit)
     runner = BubblewrapRunner(
@@ -254,10 +274,6 @@ def run_isabelle_job(
         "quick_and_dirty=false",
         "-o",
         "skip_proofs=false",
-        "-o",
-        "export_theory=true",
-        "-o",
-        "export_standard_proofs=true",
         "-o",
         f"threads={threads}",
         "-o",
@@ -307,21 +323,38 @@ def run_isabelle_job(
     if listing.status != "completed":
         raise AssuranceError(f"Isabelle source listing {listing.status}")
     sources = _source_closure(listing.stdout, materialized)
+    audit_command = [
+        "/opt/isabelle/bin/isabelle",
+        "build",
+        "-o",
+        "quick_and_dirty=false",
+        "-o",
+        "skip_proofs=false",
+        "-o",
+        "threads=1",
+        "-o",
+        f"timeout={timeout}",
+        "-d",
+        sandbox_root,
+        "-D",
+        "/workspace/audit",
+        AUDIT_SESSION,
+    ]
     audit_run = runner.run(
-        [
-            "/opt/isabelle/bin/isabelle",
-            "scala",
-            "/workspace/audit/FAF7_Audit.scala",
-            str(job["session"]),
-            "/workspace/audit/spec.tsv",
-            "/workspace/output/audit.tsv",
-        ],
+        audit_command,
         cwd=sandbox_root,
         timeout_seconds=timeout,
         memory_mb=memory,
         extra_env=font_environment,
     )
-    artifacts.append(_write_log(output, "audit.log", audit_run.stdout, audit_run.stderr))
+    artifacts.append(
+        _write_log(
+            output,
+            "audit.log",
+            f"[command]\n{shlex.join(audit_command)}\n\n{audit_run.stdout}",
+            audit_run.stderr,
+        )
+    )
     if audit_run.status != "completed":
         detail = (audit_run.stdout + "\n" + audit_run.stderr)[-4000:].strip()
         raise AssuranceError(
@@ -361,4 +394,6 @@ def run_isabelle_job(
     problems = verify_receipt(receipt, contract)
     if not problems.ok:
         raise AssuranceError("invalid generated receipt: " + "; ".join(problems.errors))
+    shutil.rmtree(home)
+    shutil.rmtree(audit)
     return receipt

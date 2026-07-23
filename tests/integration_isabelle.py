@@ -37,8 +37,19 @@ method_setup faf7_test_oracle = \<open>
 ''',
                 1,
             ).replace(
-                "using assms by (auto simp: valid_return_def strictly_synchronized_def)",
-                "by faf7_test_oracle",
+                """theorem strict_sync_return:
+  assumes "valid_return state" and "returned state"
+  shows "strictly_synchronized (targets state) (acknowledged state)"
+  using assms by (auto simp: valid_return_def strictly_synchronized_def)""",
+                r'''lemma oracle_backed_sync:
+  assumes "valid_return state" and "returned state"
+  shows "strictly_synchronized (targets state) (acknowledged state)"
+  by faf7_test_oracle
+
+theorem strict_sync_return:
+  assumes "valid_return state" and "returned state"
+  shows "strictly_synchronized (targets state) (acknowledged state)"
+  using assms by (rule oracle_backed_sync)''',
             )
             model.write_text(source, encoding="utf-8")
             fixture.commit("inject oracle for negative integration test")
@@ -64,10 +75,7 @@ method_setup faf7_test_oracle = \<open>
                     root / "job",
                 )
             except AssuranceError as exc:
-                if args.oracle and (
-                    "depends on Isabelle oracles" in str(exc)
-                    or "unreadable standard proof export" in str(exc)
-                ):
+                if args.oracle and "depends on Isabelle oracles" in str(exc):
                     print("oracle rejected")
                     return 0
                 raise
@@ -78,6 +86,8 @@ method_setup faf7_test_oracle = \<open>
                 raise AssertionError(receipt_problems.errors)
             if any(anchor["skip_proof"] for anchor in receipt["anchors"]):
                 raise AssertionError("kernel receipt contains skip_proof")
+            if (root / "job/home").exists() or (root / "job/audit").exists():
+                raise AssertionError("temporary Isabelle state survived successful audit")
             print(receipt["content_sha256"])
         return 0
     finally:

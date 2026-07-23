@@ -16,9 +16,9 @@ are rejected. Executable extensions must be reviewed as part of the accepted too
 ## Trusted computing base
 
 The trusted core is the installed `faf7` code package named by release and SHA-256. Git object access,
-bubblewrap, the accepted Isabelle distribution, Isabelle/Pure kernel and export implementation, and the
-externally reviewed host runtime are also in the operational TCB. A malicious host OS, root user,
-kernel, or accepted tool is outside this threat model.
+bubblewrap, the accepted Isabelle distribution, Isabelle/Pure kernel and theorem-dependency interfaces,
+and the externally reviewed host runtime are also in the operational TCB. A malicious host OS, root
+user, kernel, or accepted tool is outside this threat model.
 
 `measure-isabelle` measures an Isabelle tree, version, and the selected bubblewrap binary. It does not
 approve them. The resulting policy must be supplied and accepted outside the proof repository. Loading
@@ -45,9 +45,10 @@ domain model.
 
 ## Evidence and acceptance
 
-The Pure export audit is the Isabelle evidence check. Lexical theory parsing is only preflight. A valid
-receipt covers every contract anchor and the required local import closure, contains no accepted oracle
-dependency, and is bound to the contract, accepted tool policy, runner, sources, and artifact hashes.
+The trusted child-session audit over kernel theorem metadata is the Isabelle evidence check. Lexical
+theory parsing is only preflight. A valid receipt covers every contract anchor and the required local
+import closure, contains no accepted oracle dependency, and is bound to the contract, accepted tool
+policy, runner, sources, and artifact hashes.
 
 Canonical hashes detect mutation and link objects; they are not signatures and do not prove who ran the
 tool. External acceptance must authenticate the producer or storage channel and retain the bundle chain.

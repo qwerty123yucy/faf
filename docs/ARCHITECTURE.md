@@ -20,20 +20,24 @@ conclusions: it reconstructs active requirement lineage, governed projection, mo
 anchors, and trust-policy hashes from the serialized object. This is the intentional semantic
 duplication; other layers stay procedural.
 
-The Isabelle adapter builds with proofs enabled and theory/standard-proof export enabled. It selects
-the build thread count from the executing process's CPU affinity, with a host CPU-count fallback. The
-actual invocation is retained in the receipt-bound build log as opaque execution evidence, without
-adding tool-parameter semantics to the receipt schema. The build's cumulative CPU safety envelope
-scales with that parallelism while the job timeout remains a wall-clock deadline. The audit is an
-external Scala program from the trusted core reading exports produced by Pure's pre-registered
-presentation hook. Candidate ML cannot replace that already registered hook. The receipt binds the
-actual theorem, proposition, proof derivation digest, dependency names, oracle status, and local source
-closure. Unreadable proof exports, oracles, missing anchors, undeclared local theories, or changed theory
-hashes fail the job.
+The Isabelle adapter builds with proofs enabled and saves a temporary session heap. It selects the build
+thread count from the executing process's CPU affinity, with a host CPU-count fallback. The actual
+invocation is retained in the receipt-bound build log as opaque execution evidence, without adding
+tool-parameter semantics to the receipt schema. The build's cumulative CPU safety envelope scales with
+that parallelism while the job timeout remains a wall-clock deadline.
+
+The trusted core then generates a fixed child session that imports only the contracted anchor theories.
+Its ML audit obtains the named kernel theorems and uses Isabelle's `Thm_Deps` interface to inspect the
+transitive dependency and oracle metadata retained in their proof bodies. Candidate theories cannot
+replace this audit because embedded ML, setup hooks, translations, and oracle declarations are rejected
+before execution. The receipt binds the actual theorem, proposition, derivation identity, dependency
+names, oracle status, and local source closure. Missing anchors, oracles, undeclared local theories, or
+changed theory hashes fail the job. Isabelle heaps, databases, and audit inputs are temporary working
+state and are removed after a successful audit; only receipt-listed outputs remain.
 
 Candidate assurance theories may not embed Isabelle/ML, setup hooks, custom method implementations,
 syntax-translation code, or oracles. This keeps executable extensions in the reviewed toolchain rather
-than treating proof-source code as part of the kernel TCB. The export audit remains a second line of
+than treating proof-source code as part of the kernel TCB. The kernel-metadata audit remains a second line of
 defense.
 
 Modules own theories, not people or generic entities. Direct cross-module imports require an explicit
