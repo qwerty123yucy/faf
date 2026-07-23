@@ -24,6 +24,10 @@ class RunResult:
     stderr: str
 
 
+def _cpu_time_limit(timeout_seconds: int, multiplier: int) -> int:
+    return timeout_seconds * max(1, multiplier)
+
+
 def bwrap_identity() -> dict[str, str]:
     executable = shutil.which("bwrap", path="/usr/sbin:/usr/bin:/bin")
     if not executable:
@@ -148,6 +152,7 @@ class BubblewrapRunner:
         timeout_seconds: int,
         memory_mb: int,
         extra_env: Mapping[str, str] | None = None,
+        cpu_time_multiplier: int = 1,
     ) -> RunResult:
         command = self._base(cwd, extra_env or {}) + list(argv)
 
@@ -157,7 +162,8 @@ class BubblewrapRunner:
             # isolation remains part of the qualified host runtime policy.
             memory = memory_mb * 8 * 1024 * 1024
             resource.setrlimit(resource.RLIMIT_AS, (memory, memory))
-            resource.setrlimit(resource.RLIMIT_CPU, (timeout_seconds, timeout_seconds + 5))
+            cpu_time = _cpu_time_limit(timeout_seconds, cpu_time_multiplier)
+            resource.setrlimit(resource.RLIMIT_CPU, (cpu_time, cpu_time + 5))
             file_limit = max(16 * 1024**3, memory_mb * 2 * 1024 * 1024)
             resource.setrlimit(resource.RLIMIT_FSIZE, (file_limit, file_limit))
             resource.setrlimit(resource.RLIMIT_NOFILE, (1024, 1024))

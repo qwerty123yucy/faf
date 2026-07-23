@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import os
+import shlex
 from pathlib import Path
 from typing import Any
 
@@ -102,6 +104,13 @@ def _audit_spec(anchors: list[dict[str, str]]) -> str:
         + "\n"
         for anchor in anchors
     )
+
+
+def _available_thread_count() -> int:
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        return max(1, os.cpu_count() or 1)
 
 
 def _sandbox_ref(path: str, repositories: dict[str, Path]) -> tuple[str, Path]:
@@ -236,33 +245,43 @@ def run_isabelle_job(
     sandbox_root, _ = _sandbox_ref(str(job["session_root"]), materialized)
     timeout = int(job["timeout_seconds"])
     memory = int(job["memory_mb"])
+    threads = _available_thread_count()
+    build_command = [
+        "/opt/isabelle/bin/isabelle",
+        "build",
+        "-b",
+        "-o",
+        "quick_and_dirty=false",
+        "-o",
+        "skip_proofs=false",
+        "-o",
+        "export_theory=true",
+        "-o",
+        "export_standard_proofs=true",
+        "-o",
+        f"threads={threads}",
+        "-o",
+        f"timeout={timeout}",
+        "-D",
+        sandbox_root,
+        str(job["session"]),
+    ]
     build = runner.run(
-        [
-            "/opt/isabelle/bin/isabelle",
-            "build",
-            "-b",
-            "-o",
-            "quick_and_dirty=false",
-            "-o",
-            "skip_proofs=false",
-            "-o",
-            "export_theory=true",
-            "-o",
-            "export_standard_proofs=true",
-            "-o",
-            "threads=1",
-            "-o",
-            f"timeout={timeout}",
-            "-D",
-            sandbox_root,
-            str(job["session"]),
-        ],
+        build_command,
         cwd=sandbox_root,
         timeout_seconds=timeout,
         memory_mb=memory,
         extra_env=font_environment,
+        cpu_time_multiplier=threads,
     )
-    artifacts = [_write_log(output, "build.log", build.stdout, build.stderr)]
+    artifacts = [
+        _write_log(
+            output,
+            "build.log",
+            f"[command]\n{shlex.join(build_command)}\n\n{build.stdout}",
+            build.stderr,
+        )
+    ]
     if build.status != "completed":
         detail = (build.stdout + "\n" + build.stderr)[-4000:].strip()
         raise AssuranceError(

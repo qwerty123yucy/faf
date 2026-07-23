@@ -20,8 +20,12 @@ conclusions: it reconstructs active requirement lineage, governed projection, mo
 anchors, and trust-policy hashes from the serialized object. This is the intentional semantic
 duplication; other layers stay procedural.
 
-The Isabelle adapter builds with proofs enabled and theory/standard-proof export enabled. The audit is
-an external Scala program from the trusted core reading exports produced by Pure's pre-registered
+The Isabelle adapter builds with proofs enabled and theory/standard-proof export enabled. It selects
+the build thread count from the executing process's CPU affinity, with a host CPU-count fallback. The
+actual invocation is retained in the receipt-bound build log as opaque execution evidence, without
+adding tool-parameter semantics to the receipt schema. The build's cumulative CPU safety envelope
+scales with that parallelism while the job timeout remains a wall-clock deadline. The audit is an
+external Scala program from the trusted core reading exports produced by Pure's pre-registered
 presentation hook. Candidate ML cannot replace that already registered hook. The receipt binds the
 actual theorem, proposition, proof derivation digest, dependency names, oracle status, and local source
 closure. Unreadable proof exports, oracles, missing anchors, undeclared local theories, or changed theory

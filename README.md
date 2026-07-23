@@ -4,7 +4,9 @@ FAF 7 binds approved intent, committed source, kernel evidence, and an immutable
 a deliberately small orchestration framework: no legacy schema, arbitrary shell evidence, generic
 assurance graph, model-fidelity registry, or hidden compatibility layer.
 
-Version `7.0.0` is the clean release.
+Version `7.0.1` keeps the release boundary unchanged while making Isabelle execution adaptive to the
+available CPU set. It records the exact invocation as opaque log evidence and scales the cumulative CPU
+limit for parallel builds; receipt schema and claim semantics remain unchanged.
 
 ## Read first
 

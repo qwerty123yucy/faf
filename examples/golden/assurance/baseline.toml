@@ -1,5 +1,5 @@
 schema_version = 1
-framework_version = "7.0.0"
+framework_version = "7.0.1"
 id = "BASELINE-SYNC"
 profile = "PROFILE-SYNC"
 requirements = "assurance/requirements.toml"

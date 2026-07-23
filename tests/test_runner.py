@@ -3,11 +3,32 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from faf7.runner import BubblewrapRunner
+from faf7.isabelle_adapter import _available_thread_count
+from faf7.runner import BubblewrapRunner, _cpu_time_limit
 
 
 class RunnerTests(unittest.TestCase):
+    def test_parallel_cpu_envelope_preserves_wall_timeout(self) -> None:
+        self.assertEqual(_cpu_time_limit(1800, 24), 43200)
+        self.assertEqual(_cpu_time_limit(1800, 0), 1800)
+
+    def test_isabelle_threads_follow_process_affinity_with_cpu_count_fallback(self) -> None:
+        with patch(
+            "faf7.isabelle_adapter.os.sched_getaffinity",
+            return_value={0, 2, 4},
+        ):
+            self.assertEqual(_available_thread_count(), 3)
+        with (
+            patch(
+                "faf7.isabelle_adapter.os.sched_getaffinity",
+                side_effect=OSError,
+            ),
+            patch("faf7.isabelle_adapter.os.cpu_count", return_value=6),
+        ):
+            self.assertEqual(_available_thread_count(), 6)
+
     def test_environment_network_and_mount_boundaries(self) -> None:
         with tempfile.TemporaryDirectory(prefix="faf7-runner-test-") as directory:
             root = Path(directory)
