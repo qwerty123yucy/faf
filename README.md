@@ -16,6 +16,7 @@ audit, receipt schema, and claim semantics remain unchanged.
 4. `docs/ARCHITECTURE.md` — the closed execution and validation path.
 5. `docs/SCHEMA.md` — manifest fields.
 6. `docs/DEVELOPMENT.md` — bounded design for non-evidence working-tree validation.
+7. `docs/REPOSITORY_BINDINGS.md` — deferred proposal for pluggable source bindings and proof reuse.
 
 `examples/golden` is a source fixture and should be copied to a fresh Git repository before use.
 
