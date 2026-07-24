@@ -60,6 +60,11 @@ Keep proof machinery private unless it is itself an intentional stable interface
 
 ## Correspondence and proof depth
 
+Derive an implementation-informed model from the exact bound implementation and the implementation
+semantics relevant to the claim, not from the conclusion the proof is intended to establish. Preserve
+material behavior, and make each non-obvious abstraction explicit enough to review against the bound
+source.
+
 Keep reviewed implementation projection, proof-internal refinement, and qualified implementation
 refinement distinct. A faithful projection plus a proof about an abstract execution model does not by
 itself establish that the implementation refines that model. The theorem name, claim summary, and
