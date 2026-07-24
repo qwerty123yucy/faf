@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -13,6 +14,7 @@ from .bundle import build_bundle, load_bundle, verify_bundle, verify_change_agai
 from .candidate import prepare_candidate
 from .canonical import write_canonical_json
 from .contract import verify_contract
+from .development import NOTICE, validate_working_tree
 from .errors import AssuranceError, Problems
 from .freezer import framework_identity, freeze
 from .isabelle_adapter import run_isabelle_job
@@ -57,6 +59,41 @@ def _parent(path: Path | None) -> tuple[dict[str, Any] | None, Problems]:
 def command_check(args: argparse.Namespace) -> int:
     with tempfile.TemporaryDirectory(prefix="faf7-candidate-") as temporary:
         _, problems = prepare_candidate(args.project_root, Path(temporary) / "repos")
+        return _print_problems(problems)
+
+
+def command_develop(args: argparse.Namespace) -> int:
+    policies, problems = _load_policies(args.trust, verify_tree=False)
+    logs = args.logs.resolve() if args.logs is not None else None
+    if logs is not None and logs.exists():
+        problems.error(f"development log directory already exists: {logs}")
+        return _print_problems(problems)
+    print(NOTICE, file=sys.stderr)
+    if not problems.ok:
+        return _print_problems(problems)
+    with tempfile.TemporaryDirectory(prefix="faf7-develop-") as temporary:
+        work_root = Path(temporary) / "jobs"
+        summaries, validation_problems = validate_working_tree(
+            args.project_root,
+            policies,
+            work_root,
+        )
+        problems.extend(validation_problems)
+        if logs is not None:
+            for job_work in sorted(work_root.iterdir()) if work_root.is_dir() else []:
+                output = job_work / "output"
+                if output.is_dir():
+                    destination = logs / job_work.name
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copytree(output, destination)
+        for summary in summaries:
+            execution = summary.get("execution")
+            if isinstance(execution, dict):
+                print(
+                    f"{summary['job']}: completed "
+                    f"(build {execution.get('build_duration_ms')} ms, "
+                    f"audit {execution.get('audit_duration_ms')} ms)"
+                )
         return _print_problems(problems)
 
 
@@ -204,6 +241,14 @@ def parser() -> argparse.ArgumentParser:
     check = sub.add_parser("check", help="validate source manifests without executing tools")
     check.add_argument("--project-root", type=Path, default=Path.cwd())
     check.set_defaults(function=command_check)
+    develop = sub.add_parser(
+        "develop",
+        help="validate the current working tree without producing release evidence",
+    )
+    develop.add_argument("--project-root", type=Path, default=Path.cwd())
+    develop.add_argument("--trust", type=Path, action="append", default=[])
+    develop.add_argument("--logs", type=Path)
+    develop.set_defaults(function=command_develop)
     freeze_parser = sub.add_parser("freeze", help="create an immutable validation contract")
     freeze_parser.add_argument("--project-root", type=Path, default=Path.cwd())
     freeze_parser.add_argument("--trust", type=Path, action="append", default=[])

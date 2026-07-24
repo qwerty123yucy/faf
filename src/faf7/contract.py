@@ -14,6 +14,10 @@ def _nonempty(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+def _strings(value: Any) -> list[str]:
+    return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
+
+
 def _valid_ref(value: Any, repositories: set[str]) -> bool:
     if not isinstance(value, str) or value.count(":") != 1 or "\\" in value:
         return False
@@ -250,9 +254,9 @@ def verify_contract(
         level = requirement.get("level")
         expected_fields = {
             "original": {"id", "level", "source"},
-            "project": {"id", "level", "source", "parent", "profile", "subject"},
+            "project": {"id", "level", "source", "parents", "profile", "subject"},
             "formal": {
-                "id", "level", "source", "parent", "profile", "subject", "target"
+                "id", "level", "source", "parents", "profile", "subject", "target"
             },
         }.get(level) if isinstance(level, str) else None
         if (
@@ -266,11 +270,21 @@ def verify_contract(
             problems.error(f"contract requirement is invalid: {ident}")
             continue
         if level == "project":
-            parent_id = requirement.get("parent")
+            parent_ids = requirement.get("parents")
+            string_parents = _strings(parent_ids)
             profile_id = requirement.get("profile")
             subject_id = requirement.get("subject")
-            if not isinstance(parent_id, str) or requirements.get(parent_id, {}).get("level") != "original":
-                problems.error(f"contract project requirement {ident} has invalid parent")
+            if (
+                not isinstance(parent_ids, list)
+                or not parent_ids
+                or len(string_parents) != len(parent_ids)
+                or any(
+                    requirements.get(parent_id, {}).get("level") != "original"
+                    for parent_id in string_parents
+                )
+                or len(string_parents) != len(set(string_parents))
+            ):
+                problems.error(f"contract project requirement {ident} has invalid parents")
             if (
                 not isinstance(profile_id, str)
                 or profile_id not in profiles
@@ -279,12 +293,22 @@ def verify_contract(
             ):
                 problems.error(f"contract project requirement {ident} has invalid scope")
         elif level == "formal":
-            parent_id = requirement.get("parent")
-            parent = requirements.get(parent_id, {}) if isinstance(parent_id, str) else {}
-            if parent.get("level") != "project":
-                problems.error(f"contract formal requirement {ident} has invalid parent")
+            parent_ids = requirement.get("parents")
+            string_parents = _strings(parent_ids)
+            parents = [requirements.get(parent_id, {}) for parent_id in string_parents]
+            if (
+                not isinstance(parent_ids, list)
+                or not parent_ids
+                or len(string_parents) != len(parent_ids)
+                or any(
+                    requirements.get(parent_id, {}).get("level") != "project"
+                    for parent_id in string_parents
+                )
+                or len(string_parents) != len(set(string_parents))
+            ):
+                problems.error(f"contract formal requirement {ident} has invalid parents")
             for key in ("profile", "subject"):
-                if requirement.get(key) != parent.get(key):
+                if any(requirement.get(key) != parent.get(key) for parent in parents):
                     problems.error(f"contract formal requirement {ident} has {key} mismatch")
             target = requirement.get("target")
             if not isinstance(target, str) or target not in {"formal", "c"}:
@@ -305,14 +329,15 @@ def verify_contract(
         if requirement.get("level") == "formal"
     }
     project_ids = {
-        str(requirements[ident].get("parent"))
+        str(parent)
         for ident in formal_ids
-        if isinstance(requirements[ident].get("parent"), str)
+        for parent in _strings(requirements[ident].get("parents"))
     }
     original_ids = {
-        str(requirements[ident].get("parent"))
+        str(parent)
         for ident in project_ids
-        if ident in requirements and isinstance(requirements[ident].get("parent"), str)
+        if ident in requirements
+        for parent in _strings(requirements[ident].get("parents"))
     }
     if set(requirements) != formal_ids | project_ids | original_ids:
         problems.error("contract requirements are not the exact active lineage closure")
@@ -729,17 +754,19 @@ def verify_contract(
     obligation_keys: set[tuple[str, str, str, str]] = set()
     for ident in formal_ids:
         formal = requirements[ident]
-        project = requirements.get(str(formal.get("parent")), {})
-        original = requirements.get(str(project.get("parent")), {})
-        if isinstance(original.get("id"), str):
-            obligation_keys.add(
-                (
-                    original["id"],
-                    str(formal.get("profile")),
-                    str(formal.get("subject")),
-                    str(formal.get("target")),
-                )
-            )
+        for project_id in _strings(formal.get("parents")):
+            project = requirements.get(str(project_id), {})
+            for original_id in _strings(project.get("parents")):
+                original = requirements.get(str(original_id), {})
+                if isinstance(original.get("id"), str):
+                    obligation_keys.add(
+                        (
+                            original["id"],
+                            str(formal.get("profile")),
+                            str(formal.get("subject")),
+                            str(formal.get("target")),
+                        )
+                    )
     expected_governed = {
         "schema_version": 1,
         "profile": contract.get("profile"),

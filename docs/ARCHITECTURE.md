@@ -15,6 +15,10 @@ The command path is deliberately linear:
 7. validate typed receipts and the immediate release transition;
 8. emit an immutable bundle for external acceptance.
 
+The separate `develop` command reads the current working tree and reuses the source checks, proof build,
+and theorem-anchor audit without entering this release path. It emits no contract, receipt, bundle, or
+accepted outcome, and its optional logs are not evidence.
+
 The source loader provides authoring diagnostics. The pure contract validator does not trust its
 conclusions: it reconstructs active requirement lineage, governed projection, modules, claims, jobs,
 anchors, and trust-policy hashes from the serialized object. This is the intentional semantic
@@ -47,9 +51,9 @@ system.
 
 The installed `faf7` Python package is the versioned trusted core. Its code manifest is checked at
 runtime and its digest is recorded in new contracts. The full source release, including documentation,
-examples, and tests, has a separate distribution manifest. Historical parent bundles are validated
-against their recorded core identity structurally, while newly accepted bundles must match the running
-core exactly.
+examples, and tests, has a separate distribution manifest. Historical bundles are verified with their
+recorded FAF release. A new release may validate an immediate parent only while its schema remains
+accepted; an incompatible schema starts a new initial frontier instead of adding a legacy reader.
 
 FAF 7.0 intentionally has no C adapter. A C claim can bind implementation commits and retain proved
 formal facts, but cannot be promoted by a hand-written model or an unverifiable fidelity declaration.

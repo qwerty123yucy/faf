@@ -1,6 +1,6 @@
 # Working-tree development validation
 
-## Current gap
+## Purpose
 
 FAF release validation intentionally accepts only clean committed repositories. `check`, `freeze`,
 and `execute` all prepare an immutable Git candidate, so even the source-only check rejects a dirty
@@ -10,19 +10,20 @@ adapter's source checks, build settings, and theorem-anchor audit.
 
 ## Bounded development command
 
-A future `faf7 develop` command should validate the current working tree without producing evidence.
-It should:
+`faf7 develop` validates the current working tree without producing evidence. It:
 
-- load the current manifests and declared source files, including uncommitted declared inputs;
-- perform the normal source, module, import, claim, and prohibited-command checks;
-- build active Isabelle sessions with proofs enabled and the same qualified adapter restrictions;
-- audit the declared theorem anchors through the same trusted child-session mechanism;
-- return a conventional success or failure status and retain only explicitly requested local logs; and
-- identify every result as development validation that is not release evidence.
+- loads the current manifests and declared source files, including uncommitted declared inputs;
+- performs the normal source, module, import, claim, and prohibited-command checks;
+- builds active Isabelle sessions with proofs enabled and the same qualified adapter restrictions;
+- audits the declared theorem anchors through the same trusted child-session mechanism;
+- returns a conventional success or failure status and retains only explicitly requested local logs;
+- identifies every result as development validation that is not release evidence.
 
-The command must not freeze a contract, issue a receipt, build a release bundle, validate a parent
+The command does not freeze a contract, issue a receipt, build a release bundle, validate a parent
 transition, or assign an accepted claim outcome. It must not create a synthetic commit or tree identity.
 No output from the development path may be accepted by `faf7 verify`.
+It checks the configured Isabelle version and Bubblewrap identity but skips the release path's
+full-toolchain tree measurements.
 
 ## Release boundary
 
@@ -32,9 +33,9 @@ receipts. A successful development run means only that the current working state
 available proof checks; it says nothing about immutable identity, release continuity, producer
 authentication, or C refinement.
 
-## Minimum acceptance tests
+## Enforced acceptance boundary
 
-The implementation is complete when tests establish that:
+Tests establish that:
 
 1. a dirty proof working tree containing a valid change can be checked without a temporary commit;
 2. malformed manifests, prohibited Isabelle commands, proof failures, and missing theorem anchors fail

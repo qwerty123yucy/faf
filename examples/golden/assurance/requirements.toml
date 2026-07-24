@@ -18,7 +18,7 @@ source = "proof:requirements/ORIGINAL.md"
 id = "REQ-SYNC-PROJECT"
 level = "project"
 source = "proof:requirements/PROJECT.md"
-parent = "REQ-SYNC-ORIGINAL"
+parents = ["REQ-SYNC-ORIGINAL"]
 profile = "PROFILE-SYNC"
 subject = "SUBJECT-SYNC-PROTOCOL"
 
@@ -26,7 +26,7 @@ subject = "SUBJECT-SYNC-PROTOCOL"
 id = "REQ-SYNC-FORMAL"
 level = "formal"
 source = "proof:requirements/PROJECT.md"
-parent = "REQ-SYNC-PROJECT"
+parents = ["REQ-SYNC-PROJECT"]
 profile = "PROFILE-SYNC"
 subject = "SUBJECT-SYNC-PROTOCOL"
 target = "formal"

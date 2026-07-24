@@ -265,6 +265,78 @@ class ProjectTests(unittest.TestCase):
             second["governed_boundary"]["content_sha256"],
         )
 
+    def test_singular_requirement_parent_is_not_accepted(self) -> None:
+        requirements = self.fixture.root / "assurance/requirements.toml"
+        requirements.write_text(
+            requirements.read_text(encoding="utf-8").replace(
+                'parents = ["REQ-SYNC-ORIGINAL"]',
+                'parent = "REQ-SYNC-ORIGINAL"',
+            ),
+            encoding="utf-8",
+        )
+        project = Project(self.fixture.root)
+        self.assertFalse(project.problems.ok)
+        self.assertTrue(
+            any("unknown field: parent" in error for error in project.problems.errors)
+        )
+        self.assertTrue(
+            any("parents must be a non-empty array" in error for error in project.problems.errors)
+        )
+
+    def test_multiple_requirement_parents_expand_exact_lineage(self) -> None:
+        second_original = self.fixture.root / "requirements/ORIGINAL-INTEGRITY.md"
+        second_original.write_text(
+            "# Original integrity requirement\n\nThe acknowledged set remains coherent.\n",
+            encoding="utf-8",
+        )
+        requirements = self.fixture.root / "assurance/requirements.toml"
+        source = requirements.read_text(encoding="utf-8")
+        source = source.replace(
+            'parents = ["REQ-SYNC-PROJECT"]',
+            'parents = ["REQ-SYNC-PROJECT", "REQ-SYNC-INTEGRITY-PROJECT"]',
+        )
+        source += """
+
+[[requirements]]
+id = "REQ-SYNC-INTEGRITY-ORIGINAL"
+level = "original"
+source = "proof:requirements/ORIGINAL-INTEGRITY.md"
+
+[[requirements]]
+id = "REQ-SYNC-INTEGRITY-PROJECT"
+level = "project"
+source = "proof:requirements/PROJECT.md"
+parents = ["REQ-SYNC-ORIGINAL", "REQ-SYNC-INTEGRITY-ORIGINAL"]
+profile = "PROFILE-SYNC"
+subject = "SUBJECT-SYNC-PROTOCOL"
+"""
+        requirements.write_text(source, encoding="utf-8")
+        self.fixture.commit("add overlapping requirement lineage")
+
+        contract, _, problems = self.fixture.frozen()
+        self.assertTrue(problems.ok, problems.errors)
+        self.assertTrue(verify_contract(contract).ok, verify_contract(contract).errors)
+        self.assertEqual(
+            {
+                requirement["id"]
+                for requirement in contract["requirements"]["requirements"]
+            },
+            {
+                "REQ-SYNC-ORIGINAL",
+                "REQ-SYNC-PROJECT",
+                "REQ-SYNC-INTEGRITY-ORIGINAL",
+                "REQ-SYNC-INTEGRITY-PROJECT",
+                "REQ-SYNC-FORMAL",
+            },
+        )
+        self.assertEqual(
+            {
+                obligation["original"]
+                for obligation in contract["governed_boundary"]["obligations"]
+            },
+            {"REQ-SYNC-ORIGINAL", "REQ-SYNC-INTEGRITY-ORIGINAL"},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

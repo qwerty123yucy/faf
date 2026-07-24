@@ -4,10 +4,9 @@ FAF 7 binds approved intent, committed source, kernel evidence, and an immutable
 a deliberately small orchestration framework: no legacy schema, arbitrary shell evidence, generic
 assurance graph, model-fidelity registry, or hidden compatibility layer.
 
-Version `7.0.2` keeps the release boundary unchanged while replacing Isabelle's non-scalable full
-standard-proof export with a trusted child-session audit of the contracted theorem anchors. Temporary
-Isabelle databases and heaps are discarded after audit; receipt schema and claim semantics remain
-unchanged.
+Version `7.0.3` adds non-evidence working-tree validation and replaces singular requirement parents
+with explicit non-empty parent arrays. The clean committed release boundary, trusted child-session
+audit, receipt schema, and claim semantics remain unchanged.
 
 ## Read first
 
@@ -24,6 +23,8 @@ unchanged.
 
 ```bash
 python3 tools/assurance.py check --project-root PROJECT
+python3 tools/assurance.py develop --project-root PROJECT \
+  --trust /outside/project/isabelle.toml --logs /outside/project/development-logs
 python3 tools/assurance.py measure-isabelle \
   --root /path/to/Isabelle --id local-isabelle \
   --runtime-id reviewed-host-runtime --output /outside/project/isabelle.toml

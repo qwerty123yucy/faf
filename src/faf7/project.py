@@ -51,6 +51,10 @@ BLOCKERS = {"authority", "model", "implementation", "adapter", "tool", "resource
 ADAPTERS = {"isabelle.v1"}
 
 
+def _strings(value: Any) -> list[str]:
+    return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
+
+
 def local_import_candidates(imported: str, names: set[str]) -> list[str]:
     """Resolve Isabelle path qualifiers against known local theory headers."""
 
@@ -392,7 +396,12 @@ class Project:
             if not isinstance(item, dict):
                 self.problems.error(f"{label} must be a table")
                 continue
-            unknown(item, {"id", "level", "source", "parent", "profile", "subject", "target"}, label, self.problems)
+            unknown(
+                item,
+                {"id", "level", "source", "parents", "profile", "subject", "target"},
+                label,
+                self.problems,
+            )
             ident = text(item, "id", label, self.problems)
             check_id(ident, f"{label}.id", self.problems)
             level = text(item, "level", label, self.problems)
@@ -413,20 +422,17 @@ class Project:
 
     def _validate_requirement(self, ident: str, item: dict[str, Any]) -> None:
         level = item.get("level")
-        parent = item.get("parent")
+        parent_values = item.get("parents")
+        parents = parent_values if isinstance(parent_values, list) else []
         profile = item.get("profile")
         subject = item.get("subject")
         target = item.get("target")
         if level == "original":
-            for field in ("parent", "profile", "subject", "target"):
+            for field in ("parents", "profile", "subject", "target"):
                 if field in item:
                     self.problems.error(f"requirement {ident}: original must not declare {field}")
         elif level == "project":
-            parent_requirement = (
-                self.requirements.get(parent, {}) if isinstance(parent, str) else {}
-            )
-            if parent_requirement.get("level") != "original":
-                self.problems.error(f"requirement {ident}: project parent must be original")
+            self._validate_requirement_parents(ident, parent_values, "original")
             if not isinstance(profile, str) or profile not in self.profiles:
                 self.problems.error(f"requirement {ident}: unknown profile {profile}")
             if not isinstance(subject, str) or subject not in self.subjects:
@@ -434,19 +440,22 @@ class Project:
             if target is not None:
                 self.problems.error(f"requirement {ident}: project must not declare target")
         elif level == "formal":
-            project = self.requirements.get(parent, {}) if isinstance(parent, str) else {}
-            if project.get("level") != "project":
-                self.problems.error(f"requirement {ident}: formal parent must be project")
+            self._validate_requirement_parents(ident, parent_values, "project")
+            projects = [
+                self.requirements[parent]
+                for parent in parents
+                if isinstance(parent, str) and parent in self.requirements
+            ]
             if (
                 not isinstance(profile, str)
                 or profile not in self.profiles
-                or project.get("profile") != profile
+                or any(project.get("profile") != profile for project in projects)
             ):
                 self.problems.error(f"requirement {ident}: profile mismatch")
             if (
                 not isinstance(subject, str)
                 or subject not in self.subjects
-                or project.get("subject") != subject
+                or any(project.get("subject") != subject for project in projects)
             ):
                 self.problems.error(f"requirement {ident}: subject mismatch")
             if not isinstance(target, str) or target not in TARGETS:
@@ -457,18 +466,45 @@ class Project:
             ):
                 self.problems.error(f"requirement {ident}: C target requires implementation repositories")
 
+    def _validate_requirement_parents(
+        self, ident: str, value: Any, expected_level: str
+    ) -> None:
+        if not isinstance(value, list) or not value:
+            self.problems.error(f"requirement {ident}: parents must be a non-empty array")
+            return
+        if any(not isinstance(parent, str) for parent in value):
+            self.problems.error(f"requirement {ident}: parents must contain requirement ids")
+        string_parents = [parent for parent in value if isinstance(parent, str)]
+        if len(string_parents) != len(set(string_parents)):
+            self.problems.error(f"requirement {ident}: parents must not contain duplicates")
+        for parent in string_parents:
+            if self.requirements.get(parent, {}).get("level") != expected_level:
+                self.problems.error(
+                    f"requirement {ident}: every parent must be {expected_level}"
+                )
+
     def governed_projection(self) -> dict[str, Any]:
         active = self.active_requirement_ids()
         requirements = {ident: self.requirements[ident] for ident in active}
         formal = [item for item in requirements.values() if item.get("level") == "formal"]
         subject_ids = sorted({str(item["subject"]) for item in formal})
-        original_for: dict[str, str] = {}
+        originals_for: dict[str, set[str]] = {}
         for item in formal:
-            project = requirements.get(str(item.get("parent")), {})
-            original = requirements.get(str(project.get("parent")), {})
-            if isinstance(original.get("id"), str):
-                original_for[str(item["id"])] = str(original["id"])
-        original_ids = sorted(set(original_for.values()))
+            originals: set[str] = set()
+            for project_id in _strings(item.get("parents")):
+                project = requirements.get(str(project_id), {})
+                for original_id in _strings(project.get("parents")):
+                    original = requirements.get(str(original_id), {})
+                    if isinstance(original.get("id"), str):
+                        originals.add(str(original["id"]))
+            originals_for[str(item["id"])] = originals
+        original_ids = sorted(
+            {
+                original
+                for originals in originals_for.values()
+                for original in originals
+            }
+        )
         protected = [self.profiles[str(self.baseline["profile"])]["source"]]
         protected.extend(self.subjects[ident]["source"] for ident in subject_ids)
         protected.extend(self.requirements[ident]["source"] for ident in original_ids)
@@ -479,13 +515,13 @@ class Project:
         obligations = sorted(
             {
                 (
-                    original_for[str(item["id"])],
+                    original,
                     str(item["profile"]),
                     str(item["subject"]),
                     str(item["target"]),
                 )
                 for item in formal
-                if str(item.get("id")) in original_for
+                for original in originals_for.get(str(item.get("id")), set())
             }
         )
         return {
@@ -518,15 +554,15 @@ class Project:
             if item.get("level") == "formal" and item.get("profile") == active_profile
         }
         project = {
-            str(self.requirements[ident].get("parent"))
+            str(parent)
             for ident in formal
-            if isinstance(self.requirements[ident].get("parent"), str)
+            for parent in _strings(self.requirements[ident].get("parents"))
         }
         original = {
-            str(self.requirements[ident].get("parent"))
+            str(parent)
             for ident in project
             if ident in self.requirements
-            and isinstance(self.requirements[ident].get("parent"), str)
+            for parent in _strings(self.requirements[ident].get("parents"))
         }
         return formal | project | original
 

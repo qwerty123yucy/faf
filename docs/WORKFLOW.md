@@ -4,12 +4,13 @@
 2. Inspect existing public theories and choose the smallest semantic module that should own the result.
 3. For implementation-informed work, inspect the exact implementation commit before modeling it.
 4. Model, challenge, add justified assumptions, find counterexamples, and refactor the derived layer.
-5. Finish each active requirement as `proved`, `refuted`, or `blocked`.
-6. Commit the proof repository with a descriptive message and pin implementation repositories to full
+5. Use `faf7 develop` while the proof tree is uncommitted; its result is never release evidence.
+6. Finish each active requirement as `proved`, `refuted`, or `blocked`.
+7. Commit the proof repository with a descriptive message and pin implementation repositories to full
    commit IDs.
-7. If the governed boundary changed, attach the external decision artifact for that transition. If an
+8. If the governed boundary changed, attach the external decision artifact for that transition. If an
    implementation commit changed, record the repository and reason.
-8. Freeze one immutable contract under an externally accepted trust policy, execute every active job,
+9. Freeze one immutable contract under an externally accepted trust policy, execute every active job,
    verify the receipts and parent, and publish the resulting bundle through the acceptance process.
 
 ## Modeling guide (reviewed, not enforced)

@@ -4,6 +4,7 @@ import argparse
 import tempfile
 from pathlib import Path
 
+from faf7.development import validate_working_tree
 from faf7.errors import AssuranceError
 from faf7.isabelle_adapter import run_isabelle_job
 from faf7.receipt import verify_receipt
@@ -14,6 +15,7 @@ from support import GoldenRepository, configure_c_claim, dummy_trust
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--isabelle-root", type=Path, required=True)
+    parser.add_argument("--development", action="store_true")
     parser.add_argument("--c-claim", action="store_true")
     parser.add_argument("--oracle", action="store_true")
     args = parser.parse_args()
@@ -54,6 +56,32 @@ theorem strict_sync_return:
             model.write_text(source, encoding="utf-8")
             fixture.commit("inject oracle for negative integration test")
         trust = dummy_trust(args.isabelle_root.resolve())
+        if args.development:
+            project_requirement = fixture.root / "requirements/PROJECT.md"
+            project_requirement.write_text(
+                project_requirement.read_text(encoding="utf-8")
+                + "\nUncommitted development clarification.\n",
+                encoding="utf-8",
+            )
+            with tempfile.TemporaryDirectory(prefix="faf7-development-integration-") as directory:
+                work_root = Path(directory)
+                summaries, problems = validate_working_tree(
+                    fixture.root,
+                    {"isabelle.v1": trust},
+                    work_root,
+                )
+                if not problems.ok:
+                    raise AssertionError(problems.errors)
+                if len(summaries) != 1 or set(summaries[0]) != {
+                    "job",
+                    "adapter",
+                    "execution",
+                }:
+                    raise AssertionError(f"unexpected development summary: {summaries}")
+                if list(work_root.rglob("*.json")):
+                    raise AssertionError("development validation emitted JSON evidence")
+                print("development validation passed")
+            return 0
         contract, candidate, problems = fixture.frozen({"isabelle.v1": trust})
         if not problems.ok and not (
             args.oracle

@@ -9,6 +9,7 @@ test:
 integration:
 	test -n "$(ISABELLE_ROOT)"
 	PYTHONPATH=src:tests python3 tests/integration_isabelle.py --isabelle-root "$(ISABELLE_ROOT)"
+	PYTHONPATH=src:tests python3 tests/integration_isabelle.py --isabelle-root "$(ISABELLE_ROOT)" --development
 	PYTHONPATH=src:tests python3 tests/integration_isabelle.py --isabelle-root "$(ISABELLE_ROOT)" --c-claim
 	PYTHONPATH=src:tests python3 tests/integration_isabelle.py --isabelle-root "$(ISABELLE_ROOT)" --oracle
 

@@ -237,12 +237,12 @@ def _source_closure(
     return [sources[key] for key in sorted(sources)]
 
 
-def run_isabelle_job(
-    contract: dict[str, Any],
+def run_isabelle_validation(
     job: dict[str, Any],
     trust_policy: dict[str, Any],
     materialized: dict[str, Path],
     work: Path,
+    verify_toolchain: bool = True,
 ) -> dict[str, Any]:
     if job.get("adapter") != "isabelle.v1":
         raise AssuranceError("Isabelle adapter received another adapter kind")
@@ -367,20 +367,23 @@ def run_isabelle_job(
     artifacts.append({"path": "audit.tsv", "sha256": file_sha256(audit_path)})
     expected = {item["id"]: item for item in job.get("anchors", [])}
     anchors = _parse_audit(audit_path, expected)
-    try:
-        toolchain_digest = tree_sha256(Path(trust_policy["toolchain_root"]))
-    except (OSError, ValueError) as exc:
-        raise AssuranceError(f"cannot remeasure Isabelle toolchain: {exc}") from exc
-    if toolchain_digest != trust_policy.get("toolchain_sha256"):
-        raise AssuranceError("Isabelle toolchain changed during assurance execution")
-    receipt: dict[str, Any] = {
-        "schema_version": 1,
-        "kind": "isabelle-proof.v1",
-        "job": job["id"],
-        "contract_sha256": contract["content_sha256"],
-        "adapter": "isabelle.v1",
-        "toolchain": job["trust"],
-        "runner": {"kind": "bubblewrap.v1", **bwrap_identity()},
+    if verify_toolchain:
+        try:
+            toolchain_digest = tree_sha256(Path(trust_policy["toolchain_root"]))
+        except (OSError, ValueError) as exc:
+            raise AssuranceError(f"cannot remeasure Isabelle toolchain: {exc}") from exc
+        if toolchain_digest != trust_policy.get("toolchain_sha256"):
+            raise AssuranceError("Isabelle toolchain changed during assurance execution")
+    for anchor in anchors:
+        if anchor["skip_proof"]:
+            raise AssuranceError(
+                f"Isabelle anchor depends on skip_proof: {anchor['id']}"
+            )
+        if anchor["oracles"]:
+            raise AssuranceError(
+                f"Isabelle anchor depends on Isabelle oracles: {anchor['id']}"
+            )
+    result = {
         "execution": {
             "status": "completed",
             "build_duration_ms": build.duration_ms,
@@ -390,10 +393,36 @@ def run_isabelle_job(
         "anchors": anchors,
         "artifacts": artifacts,
     }
+    shutil.rmtree(home)
+    shutil.rmtree(audit)
+    return result
+
+
+def run_isabelle_job(
+    contract: dict[str, Any],
+    job: dict[str, Any],
+    trust_policy: dict[str, Any],
+    materialized: dict[str, Path],
+    work: Path,
+) -> dict[str, Any]:
+    validation = run_isabelle_validation(
+        job,
+        trust_policy,
+        materialized,
+        work,
+    )
+    receipt: dict[str, Any] = {
+        "schema_version": 1,
+        "kind": "isabelle-proof.v1",
+        "job": job["id"],
+        "contract_sha256": contract["content_sha256"],
+        "adapter": "isabelle.v1",
+        "toolchain": job["trust"],
+        "runner": {"kind": "bubblewrap.v1", **bwrap_identity()},
+        **validation,
+    }
     receipt["content_sha256"] = canonical_sha256(receipt)
     problems = verify_receipt(receipt, contract)
     if not problems.ok:
         raise AssuranceError("invalid generated receipt: " + "; ".join(problems.errors))
-    shutil.rmtree(home)
-    shutil.rmtree(audit)
     return receipt

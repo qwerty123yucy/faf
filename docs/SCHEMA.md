@@ -1,7 +1,8 @@
 # Source schema
 
 All TOML sources use `schema_version = 1`; unknown fields are errors. This schema is only FAF 7.0 and has
-no compatibility or migration path.
+no compatibility or migration path. A project moving across an incompatible FAF release starts a new
+initial frontier.
 
 ## `baseline.toml`
 
@@ -19,8 +20,10 @@ part of the persistent governed projection.
 
 A profile has `id` and protected `source`. A subject has `id`, protected `source`, and implementation
 `repositories`. Original requirements have only `id`, `level`, and protected `source`. Project
-requirements directly inherit an original and bind profile and subject. Formal requirements directly
-inherit a project requirement and add target `formal` or `c`.
+requirements declare a non-empty `parents` array of original requirements and bind profile and subject.
+Formal requirements declare a non-empty `parents` array of project requirements with the same profile
+and subject, and add target `formal` or `c`. These arrays are the complete cross-level correspondence;
+there is no separate relationship object or relation type.
 
 Only the active profile's exact formal/project/original lineage and subjects enter the contract. Derived
 project/formal sources remain proof inputs, but their identities and wording are not governed authority.
