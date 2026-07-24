@@ -24,10 +24,26 @@ must not smuggle in the desired conclusion or contradict the governed scope. Exp
 constraint close to the theorem. For C-informed models, document the important mapping from C state and
 events to the abstract state. FAF checks neither reasonableness nor fidelity.
 
+Derive an implementation-informed model from the exact bound implementation and the implementation
+semantics relevant to the claim, not from the conclusion the proof is intended to establish. Preserve
+material behavior, and make each non-obvious abstraction explicit enough to review against the bound
+source.
+
+Keep reviewed implementation projection, proof-internal refinement, and qualified implementation
+refinement distinct. A faithful projection plus a proof about an abstract execution model does not by
+itself establish that the implementation refines that model. The theorem name, claim summary, and
+release statement must describe only the deepest boundary actually established by accepted evidence.
+
+For concurrent reasoning, establish the synchronization primitive or API contract separately before
+using it to derive serialization of protected operations. State the memory, liveness, lifecycle, and
+environment boundaries required by the result rather than letting them enter implicitly.
+
 Do not register exploratory edits. The final theorem, its premises, module interface, committed inputs,
 and evidence are the maintained record.
 
-## Requirement decomposition
+## Requirement and portfolio organization (reviewed, not enforced)
+
+### Requirement decomposition
 
 Natural-language requirements are not expected to form one-to-one boundaries. One original requirement
 may have several project refinements, one project requirement may have several formal refinements, and
@@ -39,7 +55,7 @@ independently. Do not create requirements merely to mirror lemmas, files, proof 
 contracts. Those belong to proof architecture and may be refactored without changing requirement
 identity.
 
-## Project and contract organization
+### Portfolio and contract ownership
 
 A proof repository normally represents a governed assurance portfolio for a system or product
 lineage, not one repository per requirement. Requirements under the same governance and release
@@ -57,22 +73,6 @@ Place contracts with their semantic owner. A domain's public contract remains in
 other domains import it. Promote a contract into a common foundation only after real independent
 consumers establish a stable shared meaning; a filename suffix or anticipated reuse is not sufficient.
 Keep proof machinery private unless it is itself an intentional stable interface.
-
-## Correspondence and proof depth
-
-Derive an implementation-informed model from the exact bound implementation and the implementation
-semantics relevant to the claim, not from the conclusion the proof is intended to establish. Preserve
-material behavior, and make each non-obvious abstraction explicit enough to review against the bound
-source.
-
-Keep reviewed implementation projection, proof-internal refinement, and qualified implementation
-refinement distinct. A faithful projection plus a proof about an abstract execution model does not by
-itself establish that the implementation refines that model. The theorem name, claim summary, and
-release statement must describe only the deepest boundary actually established by accepted evidence.
-
-For concurrent reasoning, establish the synchronization primitive or API contract separately before
-using it to derive serialization of protected operations. State the memory, liveness, lifecycle, and
-environment boundaries required by the result rather than letting them enter implicitly.
 
 ## Failure paths
 
