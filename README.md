@@ -16,6 +16,7 @@ unchanged.
 3. `docs/TRUST.md` — exact guarantee and trusted computing base.
 4. `docs/ARCHITECTURE.md` — the closed execution and validation path.
 5. `docs/SCHEMA.md` — manifest fields.
+6. `docs/DEVELOPMENT.md` — bounded design for non-evidence working-tree validation.
 
 `examples/golden` is a source fixture and should be copied to a fresh Git repository before use.
 
