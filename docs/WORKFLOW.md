@@ -27,6 +27,48 @@ events to the abstract state. FAF checks neither reasonableness nor fidelity.
 Do not register exploratory edits. The final theorem, its premises, module interface, committed inputs,
 and evidence are the maintained record.
 
+## Requirement decomposition
+
+Natural-language requirements are not expected to form one-to-one boundaries. One original requirement
+may have several project refinements, one project requirement may have several formal refinements, and
+each refinement may cite several parents. The parent arrays are complete traceability edges, not a
+general relationship model.
+
+Split a requirement when its governed scope, target, outcome, or change authority can vary
+independently. Do not create requirements merely to mirror lemmas, files, proof steps, or internal
+contracts. Those belong to proof architecture and may be refactored without changing requirement
+identity.
+
+## Project and contract organization
+
+A proof repository normally represents a governed assurance portfolio for a system or product
+lineage, not one repository per requirement. Requirements under the same governance and release
+lifecycle should normally be sibling semantic domains that share the repository's requirement,
+module, and claim manifests. Use a separate proof repository when the governed system, authority
+boundary, or release lifecycle is genuinely independent. Directory names remain a project convention,
+not FAF schema.
+
+Keep profile, subject, and release identity distinct. A profile states the active assurance envelope;
+a subject names what is guaranteed and the relevant implementation repositories; a release binds exact
+commits and evidence. Do not collapse these roles into a single requirement-specific or release-specific
+document.
+
+Place contracts with their semantic owner. A domain's public contract remains in that domain even when
+other domains import it. Promote a contract into a common foundation only after real independent
+consumers establish a stable shared meaning; a filename suffix or anticipated reuse is not sufficient.
+Keep proof machinery private unless it is itself an intentional stable interface.
+
+## Correspondence and proof depth
+
+Keep reviewed implementation projection, proof-internal refinement, and qualified implementation
+refinement distinct. A faithful projection plus a proof about an abstract execution model does not by
+itself establish that the implementation refines that model. The theorem name, claim summary, and
+release statement must describe only the deepest boundary actually established by accepted evidence.
+
+For concurrent reasoning, establish the synchronization primitive or API contract separately before
+using it to derive serialization of protected operations. State the memory, liveness, lifecycle, and
+environment boundaries required by the result rather than letting them enter implicitly.
+
 ## Failure paths
 
 If a counterexample exposes an implementation defect, preserve the replayable diagnostic against the
