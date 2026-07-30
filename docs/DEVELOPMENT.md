@@ -46,3 +46,14 @@ Tests establish that:
 
 This command is a development convenience, not a second assurance workflow or an exception to release
 closure.
+
+## Checkpoint cadence
+
+A project may accumulate several checked proof or implementation commits between releases. There is no
+receipt per commit: each successful `develop` run validates only the then-current working state, while
+the next release validates and binds the complete candidate against its immediate parent.
+
+Release often enough that the parent-to-candidate Git and contract delta remains reviewable and
+recoverable, but not mechanically after every property. The project chooses that cadence. Git records
+the intervening source commits; the parent and candidate contracts record the exact repositories,
+inputs, claims, anchors, and governed boundary at the two accepted checkpoints.

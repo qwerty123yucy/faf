@@ -13,6 +13,11 @@
 9. Freeze one immutable contract under an externally accepted trust policy, execute every active job,
    verify the receipts and parent, and publish the resulting bundle through the acceptance process.
 
+Steps 3 through 8 may repeat across several proof and implementation commits before step 9. FAF does
+not require one release per theorem or commit. Use Git to inspect the commit delta and the parent and
+candidate contracts to inspect the exact assurance delta; do not add a second framework-maintained
+history or status model.
+
 ## Modeling guide (reviewed, not enforced)
 
 Prefer a small public theory that states vocabulary and semantic contracts, with representation and
