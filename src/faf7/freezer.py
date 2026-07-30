@@ -98,9 +98,10 @@ def freeze(
         "jobs": jobs,
         "change": project.baseline.get("change"),
         "isolation": {
-            "runner": "bubblewrap.v1",
-            "network": False,
-            "source_mode": "git-tree-blobs-read-only",
+            "runner": "process.v1",
+            "network": "external-runtime",
+            "filesystem": "external-runtime",
+            "source_mode": "git-tree-blobs-rechecked",
             "environment": "adapter-constructed",
             "cache": "ephemeral",
         },

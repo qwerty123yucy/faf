@@ -11,7 +11,7 @@ The command path is deliberately linear:
 3. parse and validate the project only from that immutable candidate;
 4. freeze the active semantic closure into a canonical contract;
 5. independently reconstruct and validate the serialized contract;
-6. execute built-in adapters in bubblewrap;
+6. execute built-in adapters under the externally accepted runtime;
 7. validate typed receipts and the immediate release transition;
 8. emit an immutable bundle for external acceptance.
 
@@ -29,6 +29,12 @@ thread count from the executing process's CPU affinity, with a host CPU-count fa
 invocation is retained in the receipt-bound build log as opaque execution evidence, without adding
 tool-parameter semantics to the receipt schema. The build's cumulative CPU safety envelope scales with
 that parallelism while the job timeout remains a wall-clock deadline.
+
+The trusted core launches only its fixed adapter argv, with a fresh HOME/cache, a constructed
+environment, process-group timeout handling, and address-space, CPU, file-size, and descriptor limits.
+It does not create user, mount, or network namespaces. Filesystem, network, and hard resident-memory
+isolation are properties of the accepted external runtime identity, not claims made by the process
+runner.
 
 The trusted core then generates a fixed child session that imports only the contracted anchor theories.
 Its ML audit obtains the named kernel theorems and uses Isabelle's `Thm_Deps` interface to inspect the
@@ -55,5 +61,5 @@ examples, and tests, has a separate distribution manifest. Historical bundles ar
 recorded FAF release. A new release may validate an immediate parent only while its schema remains
 accepted; an incompatible schema starts a new initial frontier instead of adding a legacy reader.
 
-FAF 7.0 intentionally has no C adapter. A C claim can bind implementation commits and retain proved
+FAF 7.1 intentionally has no C adapter. A C claim can bind implementation commits and retain proved
 formal facts, but cannot be promoted by a hand-written model or an unverifiable fidelity declaration.

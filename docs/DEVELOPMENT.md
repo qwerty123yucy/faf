@@ -22,8 +22,8 @@ adapter's source checks, build settings, and theorem-anchor audit.
 The command does not freeze a contract, issue a receipt, build a release bundle, validate a parent
 transition, or assign an accepted claim outcome. It must not create a synthetic commit or tree identity.
 No output from the development path may be accepted by `faf7 verify`.
-It checks the configured Isabelle version and Bubblewrap identity but skips the release path's
-full-toolchain tree measurements.
+It checks the configured Isabelle version but skips the release path's full-toolchain tree
+measurements.
 
 ## Release boundary
 

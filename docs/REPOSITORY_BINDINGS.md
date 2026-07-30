@@ -2,7 +2,7 @@
 
 ## Status
 
-This is a deferred design proposal. FAF 7.0.3 does not implement it, and this document changes no
+This is a deferred design proposal. FAF 7.1 does not implement it, and this document changes no
 source schema, command, adapter, contract, receipt, or release behavior. Implementation should wait
 for a concrete second assurance project that needs to reuse an existing proof repository.
 

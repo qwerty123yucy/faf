@@ -50,11 +50,6 @@ class ReceiptTests(unittest.TestCase):
             "contract_sha256": self.contract["content_sha256"],
             "adapter": "isabelle.v1",
             "toolchain": job["trust"],
-            "runner": {
-                "kind": "bubblewrap.v1",
-                "version": job["trust"]["runner_version"],
-                "sha256": job["trust"]["runner_sha256"],
-            },
             "execution": {
                 "status": "completed",
                 "build_duration_ms": 1,

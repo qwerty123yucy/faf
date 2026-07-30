@@ -500,7 +500,7 @@ def verify_contract(
         trust = job.get("trust")
         trust_fields = {
             "schema_version", "id", "adapter", "toolchain_version", "toolchain_sha256",
-            "runtime_id", "runner_version", "runner_sha256", "policy_sha256"
+            "runtime_id", "policy_sha256"
         }
         if (
             not isinstance(trust, dict)
@@ -510,11 +510,8 @@ def verify_contract(
             or not _nonempty(trust.get("id"))
             or not _nonempty(trust.get("toolchain_version"))
             or not _nonempty(trust.get("runtime_id"))
-            or not _nonempty(trust.get("runner_version"))
             or not isinstance(trust.get("toolchain_sha256"), str)
             or not SHA256.fullmatch(trust["toolchain_sha256"])
-            or not isinstance(trust.get("runner_sha256"), str)
-            or not SHA256.fullmatch(trust["runner_sha256"])
         ):
             problems.error(f"contract job {ident} trust policy is invalid")
         elif trust.get("policy_sha256") != canonical_sha256(
@@ -527,8 +524,6 @@ def verify_contract(
                     "toolchain_version",
                     "toolchain_sha256",
                     "runtime_id",
-                    "runner_version",
-                    "runner_sha256",
                 )
             }
         ):
@@ -798,9 +793,10 @@ def verify_contract(
         problems.error("contract governed boundary is not derived from the active governed scope")
     isolation = contract.get("isolation")
     if isolation != {
-        "runner": "bubblewrap.v1",
-        "network": False,
-        "source_mode": "git-tree-blobs-read-only",
+        "runner": "process.v1",
+        "network": "external-runtime",
+        "filesystem": "external-runtime",
+        "source_mode": "git-tree-blobs-rechecked",
         "environment": "adapter-constructed",
         "cache": "ephemeral",
     }:

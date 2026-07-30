@@ -224,8 +224,6 @@ def command_measure(args: argparse.Namespace) -> int:
         f"toolchain_version = {_toml_string(str(policy['toolchain_version']))}",
         f"toolchain_sha256 = {_toml_string(str(policy['toolchain_sha256']))}",
         f"runtime_id = {_toml_string(str(policy['runtime_id']))}",
-        f"runner_version = {_toml_string(str(policy['runner_version']))}",
-        f"runner_sha256 = {_toml_string(str(policy['runner_sha256']))}",
         "",
     ]
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -254,7 +252,10 @@ def parser() -> argparse.ArgumentParser:
     freeze_parser.add_argument("--trust", type=Path, action="append", default=[])
     freeze_parser.add_argument("--output", type=Path, required=True)
     freeze_parser.set_defaults(function=command_freeze)
-    execute = sub.add_parser("execute", help="run every active job in isolation and build a release bundle")
+    execute = sub.add_parser(
+        "execute",
+        help="run every active job under the accepted runtime and build a release bundle",
+    )
     execute.add_argument("--project-root", type=Path, default=Path.cwd())
     execute.add_argument("--trust", type=Path, action="append", default=[])
     execute.add_argument("--parent", type=Path)
@@ -267,7 +268,7 @@ def parser() -> argparse.ArgumentParser:
     verify.add_argument("--artifacts", type=Path)
     verify.set_defaults(function=command_verify)
     measure = sub.add_parser(
-        "measure-isabelle", help="measure Isabelle and bubblewrap for an external trust policy"
+        "measure-isabelle", help="measure Isabelle for an external trust policy"
     )
     measure.add_argument("--root", type=Path, required=True)
     measure.add_argument("--id", required=True)

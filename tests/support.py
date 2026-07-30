@@ -10,7 +10,6 @@ from faf7.candidate import Candidate, prepare_candidate
 from faf7.canonical import canonical_sha256, tree_sha256
 from faf7.errors import Problems
 from faf7.freezer import freeze
-from faf7.runner import bwrap_identity
 
 ROOT = Path(__file__).resolve().parents[1]
 GOLDEN = ROOT / "examples" / "golden"
@@ -149,7 +148,6 @@ supporting_evidence = "JOB-SYNC-ISABELLE"
 
 
 def dummy_trust(toolchain_root: Path = Path("/nonexistent")) -> dict[str, object]:
-    runner = bwrap_identity()
     toolchain_digest = tree_sha256(toolchain_root) if toolchain_root.is_dir() else "1" * 64
     policy: dict[str, object] = {
         "schema_version": 1,
@@ -158,8 +156,6 @@ def dummy_trust(toolchain_root: Path = Path("/nonexistent")) -> dict[str, object
         "toolchain_version": "Isabelle2025-2",
         "toolchain_sha256": toolchain_digest,
         "runtime_id": "test-runtime",
-        "runner_version": runner["version"],
-        "runner_sha256": runner["sha256"],
         "toolchain_root": str(toolchain_root),
     }
     policy["policy_sha256"] = canonical_sha256(
@@ -172,8 +168,6 @@ def dummy_trust(toolchain_root: Path = Path("/nonexistent")) -> dict[str, object
                 "toolchain_version",
                 "toolchain_sha256",
                 "runtime_id",
-                "runner_version",
-                "runner_sha256",
             )
         }
     )

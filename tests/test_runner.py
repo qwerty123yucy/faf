@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from faf7.isabelle_adapter import _available_thread_count
-from faf7.runner import BubblewrapRunner, _cpu_time_limit
+from faf7.runner import ProcessRunner, _cpu_time_limit
 
 
 class RunnerTests(unittest.TestCase):
@@ -29,78 +29,48 @@ class RunnerTests(unittest.TestCase):
         ):
             self.assertEqual(_available_thread_count(), 6)
 
-    def test_environment_network_and_mount_boundaries(self) -> None:
+    def test_constructed_environment_and_working_directory(self) -> None:
         with tempfile.TemporaryDirectory(prefix="faf7-runner-test-") as directory:
             root = Path(directory)
-            repository = root / "repo"
-            repository.mkdir()
-            toolchain = root / "toolchain"
-            toolchain.mkdir()
-            (repository / "input.txt").write_text("fixed\n", encoding="utf-8")
-            runner = BubblewrapRunner(
-                toolchain,
-                {"proof": repository},
-                root / "home",
-                root / "output",
-            )
-            environment = runner.run(
-                [
-                    "/usr/bin/python3",
-                    "-c",
-                    "import os; assert 'FAF7_AMBIENT' not in os.environ; "
-                    "assert not os.path.exists('/home/yucy'); "
-                    "open('/workspace/output/result', 'w').write('ok')",
-                ],
-                "/workspace/repos/proof",
-                10,
-                1024,
-                {"FAF7_DECLARED": "yes"},
-            )
-            self.assertEqual(environment.status, "completed", environment.stderr)
-            self.assertEqual((root / "output/result").read_text(encoding="utf-8"), "ok")
-            readonly = runner.run(
-                [
-                    "/usr/bin/python3",
-                    "-c",
-                    "open('/workspace/repos/proof/input.txt', 'w').write('changed')",
-                ],
-                "/workspace/repos/proof",
-                10,
-                1024,
-            )
-            self.assertEqual(readonly.status, "error")
-            network = runner.run(
-                [
-                    "/usr/bin/python3",
-                    "-c",
-                    "import socket; socket.create_connection(('1.1.1.1', 53), 1)",
-                ],
-                "/workspace/repos/proof",
-                10,
-                1024,
-            )
-            self.assertEqual(network.status, "error")
+            work = root / "work"
+            work.mkdir()
+            home = root / "home"
+            runner = ProcessRunner(root / "toolchain", home)
+            with patch.dict("os.environ", {"FAF7_AMBIENT": "forbidden"}, clear=False):
+                result = runner.run(
+                    [
+                        "/usr/bin/python3",
+                        "-c",
+                        "import os, pathlib; "
+                        "assert 'FAF7_AMBIENT' not in os.environ; "
+                        "assert os.environ['FAF7_DECLARED'] == 'yes'; "
+                        "assert pathlib.Path.cwd() == pathlib.Path(os.environ['EXPECTED_CWD']); "
+                        "assert pathlib.Path(os.environ['HOME']) == pathlib.Path(os.environ['EXPECTED_HOME'])",
+                    ],
+                    work,
+                    10,
+                    1024,
+                    {
+                        "FAF7_DECLARED": "yes",
+                        "EXPECTED_CWD": str(work),
+                        "EXPECTED_HOME": str(home),
+                    },
+                )
+            self.assertEqual(result.status, "completed", result.stderr)
 
     def test_output_capture_is_bounded(self) -> None:
         with tempfile.TemporaryDirectory(prefix="faf7-runner-output-test-") as directory:
             root = Path(directory)
-            repository = root / "repo"
-            repository.mkdir()
-            toolchain = root / "toolchain"
-            toolchain.mkdir()
-            runner = BubblewrapRunner(
-                toolchain,
-                {"proof": repository},
-                root / "home",
-                root / "output",
-            )
+            work = root / "work"
+            work.mkdir()
+            runner = ProcessRunner(root / "toolchain", root / "home")
             result = runner.run(
                 [
                     "/usr/bin/python3",
                     "-c",
                     "import sys; sys.stdout.write('x' * (9 * 1024 * 1024))",
                 ],
-                "/workspace/repos/proof",
+                work,
                 10,
                 1024,
             )

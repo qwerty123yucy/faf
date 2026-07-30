@@ -37,7 +37,7 @@ never available as a downstream fact; conditional knowledge remains a theorem wi
 A `formal` target says only that the named Isabelle theorem was checked for the exact committed input
 and accepted tool policy.
 
-A `c` target binds the relevant implementation repository commits. FAF 7.0 has no qualified C
+A `c` target binds the relevant implementation repository commits. FAF 7.1 has no qualified C
 semantics/refinement adapter, so a C target cannot be `proved` or `refuted`; it remains `blocked`.
 Implementation-informed Isabelle theorems may still be recorded as `established` formal facts.
 

@@ -4,9 +4,11 @@ FAF 7 binds approved intent, committed source, kernel evidence, and an immutable
 a deliberately small orchestration framework: no legacy schema, arbitrary shell evidence, generic
 assurance graph, model-fidelity registry, or hidden compatibility layer.
 
-Version `7.0.3` adds non-evidence working-tree validation and replaces singular requirement parents
-with explicit non-empty parent arrays. The clean committed release boundary, trusted child-session
-audit, receipt schema, and claim semantics remain unchanged.
+Version `7.1.0` removes the Bubblewrap dependency and executes the fixed Isabelle adapter directly
+under an externally accepted runtime identity. FAF still constructs the process environment, applies
+resource limits, rechecks materialized repositories and the toolchain, and audits theorem anchors;
+filesystem, network, and hard resource isolation now belong explicitly to that external runtime
+boundary. This trust-policy and receipt change starts a new initial frontier from FAF 7.0.
 
 ## Read first
 
@@ -40,11 +42,11 @@ Trust policies, contracts, receipts, logs, and bundles stay outside the proof so
 
 ## Release capability
 
-`isabelle.v1` builds with proofs enabled inside a networkless, read-only-source bubblewrap sandbox. A
-trusted generated child session reads kernel theorem metadata after candidate ML has been excluded. The
-release test covers a valid theorem, a blocked C claim with an established formal theorem, and rejection
-of an oracle hidden behind a theorem dependency.
+`isabelle.v1` builds with proofs enabled under the accepted runtime policy. A trusted generated child
+session reads kernel theorem metadata after candidate ML has been excluded. The release test covers a
+valid theorem, a blocked C claim with an established formal theorem, and rejection of an oracle hidden
+behind a theorem dependency.
 
-FAF 7.0 has no C semantics/refinement adapter. It binds implementation commits for C-target work but
+FAF 7.1 has no C semantics/refinement adapter. It binds implementation commits for C-target work but
 does not claim that an Isabelle model equals the C program. Such claims remain `blocked`; faithful C
 modeling and nearby explanations are review obligations, not an unenforceable registry checkbox.

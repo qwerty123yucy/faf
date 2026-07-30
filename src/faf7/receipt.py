@@ -18,7 +18,6 @@ RECEIPT_FIELDS = {
     "contract_sha256",
     "adapter",
     "toolchain",
-    "runner",
     "execution",
     "sources",
     "anchors",
@@ -76,20 +75,6 @@ def verify_receipt(receipt: Any, contract: dict[str, Any]) -> Problems:
         problems.error("receipt adapter does not match job")
     if receipt.get("toolchain") != job.get("trust"):
         problems.error("receipt toolchain does not match contract trust policy")
-    runner = receipt.get("runner")
-    trust = job.get("trust") if isinstance(job.get("trust"), dict) else {}
-    if (
-        not isinstance(runner, dict)
-        or set(runner) != {"kind", "version", "sha256"}
-        or runner.get("kind") != "bubblewrap.v1"
-        or not isinstance(runner.get("version"), str)
-        or not runner["version"].strip()
-        or not isinstance(runner.get("sha256"), str)
-        or not SHA256.fullmatch(runner["sha256"])
-        or runner.get("version") != trust.get("runner_version")
-        or runner.get("sha256") != trust.get("runner_sha256")
-    ):
-        problems.error("receipt runner identity is invalid")
     execution = receipt.get("execution")
     if (
         not isinstance(execution, dict)

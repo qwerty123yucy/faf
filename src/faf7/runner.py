@@ -1,10 +1,10 @@
-"""Bubblewrap execution with a constructed environment and resource limits."""
+"""Direct adapter execution with a constructed environment and resource limits."""
 
 from __future__ import annotations
 
-import hashlib
+import os
 import resource
-import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -28,138 +28,57 @@ def _cpu_time_limit(timeout_seconds: int, multiplier: int) -> int:
     return timeout_seconds * max(1, multiplier)
 
 
-def bwrap_identity() -> dict[str, str]:
-    executable = shutil.which("bwrap", path="/usr/sbin:/usr/bin:/bin")
-    if not executable:
-        raise AssuranceError("bubblewrap is required for assurance execution")
-    process = subprocess.run(
-        [executable, "--version"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-        env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"},
-    )
-    if process.returncode != 0:
-        raise AssuranceError(f"cannot identify bubblewrap: {process.stderr.strip()}")
-    digest = hashlib.sha256(Path(executable).read_bytes()).hexdigest()
-    return {"version": process.stdout.strip(), "sha256": digest}
+class ProcessRunner:
+    """Run one fixed adapter command under the accepted external runtime."""
 
-
-class BubblewrapRunner:
-    def __init__(
-        self,
-        toolchain_root: Path,
-        repositories: Mapping[str, Path],
-        home: Path,
-        output: Path,
-        audit: Path | None = None,
-    ):
+    def __init__(self, toolchain_root: Path, home: Path):
         self.toolchain_root = toolchain_root.resolve()
-        self.repositories = {key: value.resolve() for key, value in repositories.items()}
         self.home = home.resolve()
-        self.output = output.resolve()
-        self.audit = audit.resolve() if audit else None
         self.home.mkdir(parents=True, exist_ok=True)
-        self.output.mkdir(parents=True, exist_ok=True)
+        (self.home / "tmp").mkdir(exist_ok=True)
 
-    def _base(self, cwd: str, extra_env: Mapping[str, str]) -> list[str]:
-        executable = shutil.which("bwrap", path="/usr/sbin:/usr/bin:/bin")
-        if not executable:
-            raise AssuranceError("bubblewrap is required for assurance execution")
-        command = [
-            executable,
-            "--unshare-all",
-            "--unshare-user",
-            "--disable-userns",
-            "--new-session",
-            "--die-with-parent",
-            "--hostname",
-            "faf7",
-            "--clearenv",
-            "--ro-bind",
-            "/usr",
-            "/usr",
-            "--ro-bind-try",
-            "/bin",
-            "/bin",
-            "--ro-bind-try",
-            "/lib",
-            "/lib",
-            "--ro-bind-try",
-            "/lib64",
-            "/lib64",
-            "--ro-bind",
-            "/etc",
-            "/etc",
-            "--dir",
-            "/var",
-            "--dir",
-            "/var/cache",
-            "--ro-bind-try",
-            "/var/cache/fontconfig",
-            "/var/cache/fontconfig",
-            "--ro-bind",
-            str(self.toolchain_root),
-            "/opt/isabelle",
-            "--proc",
-            "/proc",
-            "--dev",
-            "/dev",
-            "--tmpfs",
-            "/tmp",
-            "--dir",
-            "/home",
-            "--bind",
-            str(self.home),
-            "/home/runner",
-            "--dir",
-            "/workspace",
-            "--dir",
-            "/workspace/repos",
-            "--bind",
-            str(self.output),
-            "/workspace/output",
-        ]
-        for ident, path in sorted(self.repositories.items()):
-            command.extend(["--ro-bind", str(path), f"/workspace/repos/{ident}"])
-        if self.audit:
-            command.extend(["--ro-bind", str(self.audit), "/workspace/audit"])
+    def _environment(self, extra: Mapping[str, str]) -> dict[str, str]:
         environment = {
-            "HOME": "/home/runner",
-            "USER_HOME": "/home/runner",
-            "ISABELLE_HOME_USER": "/home/runner/.isabelle",
+            "HOME": str(self.home),
+            "USER_HOME": str(self.home),
+            "ISABELLE_HOME_USER": str(self.home / ".isabelle"),
             "USER": "runner",
             "LOGNAME": "runner",
-            "PATH": "/opt/isabelle/bin:/usr/bin:/bin",
+            "PATH": f"{self.toolchain_root / 'bin'}:/usr/bin:/bin",
             "LC_ALL": "C.UTF-8",
             "LANG": "C.UTF-8",
             "TZ": "UTC",
             "SOURCE_DATE_EPOCH": "0",
+            "TMPDIR": str(self.home / "tmp"),
         }
-        environment.update(extra_env)
-        for key, value in sorted(environment.items()):
-            command.extend(["--setenv", key, value])
-        command.extend(["--chdir", cwd, "--"])
-        return command
+        overlap = set(environment) & set(extra)
+        if overlap:
+            raise AssuranceError(
+                f"adapter environment overrides reserved variables: {sorted(overlap)}"
+            )
+        environment.update(extra)
+        return environment
 
     def run(
         self,
         argv: Sequence[str],
-        cwd: str,
+        cwd: Path,
         timeout_seconds: int,
         memory_mb: int,
         extra_env: Mapping[str, str] | None = None,
         cpu_time_multiplier: int = 1,
     ) -> RunResult:
-        command = self._base(cwd, extra_env or {}) + list(argv)
+        command = list(argv)
+        directory = cwd.resolve()
+        if not command:
+            raise AssuranceError("adapter command must not be empty")
+        if not directory.is_dir():
+            raise AssuranceError(f"adapter working directory does not exist: {directory}")
 
         def limits() -> None:
             # JVM and Poly/ML reserve substantially more virtual address space than
             # their resident set. RLIMIT_AS is an 8x safety envelope; hard RSS
-            # isolation remains part of the qualified host runtime policy.
+            # accounting remains part of the accepted external runtime.
             memory = memory_mb * 8 * 1024 * 1024
             resource.setrlimit(resource.RLIMIT_AS, (memory, memory))
             cpu_time = _cpu_time_limit(timeout_seconds, cpu_time_multiplier)
@@ -172,14 +91,16 @@ class BubblewrapRunner:
         try:
             process = subprocess.Popen(
                 command,
+                cwd=directory,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 preexec_fn=limits,
-                env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"},
+                start_new_session=True,
+                env=self._environment(extra_env or {}),
             )
         except OSError as exc:
-            raise AssuranceError(f"cannot start isolated adapter: {exc}") from exc
+            raise AssuranceError(f"cannot start adapter process: {exc}") from exc
         limit = 8 * 1024 * 1024
 
         def drain(stream: object, chunks: list[bytes]) -> None:
@@ -216,7 +137,11 @@ class BubblewrapRunner:
         except subprocess.TimeoutExpired:
             status = "timeout"
             returncode = None
-            process.kill()
+        if process.poll() is None:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
             process.wait()
         stdout_thread.join()
         stderr_thread.join()

@@ -8,7 +8,6 @@ from typing import Any
 
 from .canonical import canonical_sha256, tree_sha256
 from .errors import AssuranceError, Problems
-from .runner import bwrap_identity
 from .schema import SHA256, check_schema, load_toml, text, unknown
 
 
@@ -24,8 +23,6 @@ def load_trust_policy(path: Path, problems: Problems, verify_tree: bool = True) 
             "toolchain_version",
             "toolchain_sha256",
             "runtime_id",
-            "runner_version",
-            "runner_sha256",
         },
         "trust policy",
         problems,
@@ -38,8 +35,6 @@ def load_trust_policy(path: Path, problems: Problems, verify_tree: bool = True) 
         "toolchain_version",
         "toolchain_sha256",
         "runtime_id",
-        "runner_version",
-        "runner_sha256",
     ):
         text(doc, key, "trust policy", problems)
     if doc.get("adapter") != "isabelle.v1":
@@ -47,18 +42,6 @@ def load_trust_policy(path: Path, problems: Problems, verify_tree: bool = True) 
     digest = doc.get("toolchain_sha256")
     if isinstance(digest, str) and not SHA256.fullmatch(digest):
         problems.error("trust policy.toolchain_sha256 must be SHA-256")
-    runner_digest = doc.get("runner_sha256")
-    if isinstance(runner_digest, str) and not SHA256.fullmatch(runner_digest):
-        problems.error("trust policy.runner_sha256 must be SHA-256")
-    try:
-        actual_runner = bwrap_identity()
-        if (
-            actual_runner.get("version") != doc.get("runner_version")
-            or actual_runner.get("sha256") != runner_digest
-        ):
-            problems.error("bubblewrap identity does not match trust policy")
-    except AssuranceError as exc:
-        problems.error(str(exc))
     root = Path(str(doc.get("toolchain_root", ""))).resolve()
     executable = root / "bin" / "isabelle"
     if not executable.is_file():
@@ -93,8 +76,6 @@ def load_trust_policy(path: Path, problems: Problems, verify_tree: bool = True) 
             "toolchain_version",
             "toolchain_sha256",
             "runtime_id",
-            "runner_version",
-            "runner_sha256",
         )
     }
     policy_body = {
@@ -127,7 +108,6 @@ def measure_isabelle(root: Path, ident: str, runtime_id: str) -> dict[str, Any]:
     )
     if process.returncode != 0:
         raise AssuranceError(f"cannot run Isabelle: {process.stderr.strip()}")
-    runner = bwrap_identity()
     try:
         toolchain_digest = tree_sha256(root)
     except (OSError, ValueError) as exc:
@@ -140,6 +120,4 @@ def measure_isabelle(root: Path, ident: str, runtime_id: str) -> dict[str, Any]:
         "toolchain_version": process.stdout.strip(),
         "toolchain_sha256": toolchain_digest,
         "runtime_id": runtime_id,
-        "runner_version": runner["version"],
-        "runner_sha256": runner["sha256"],
     }

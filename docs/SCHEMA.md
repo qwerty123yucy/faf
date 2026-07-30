@@ -1,8 +1,8 @@
 # Source schema
 
-All TOML sources use `schema_version = 1`; unknown fields are errors. This schema is only FAF 7.0 and has
-no compatibility or migration path. A project moving across an incompatible FAF release starts a new
-initial frontier.
+All TOML sources use `schema_version = 1`; unknown fields are errors. This schema is only FAF 7.1 and
+has no compatibility or migration path. FAF 7.1 removes the FAF 7.0 Bubblewrap policy and receipt
+fields, so a project moving from 7.0 starts a new initial frontier.
 
 ## `baseline.toml`
 
@@ -47,7 +47,7 @@ Every active formal requirement has exactly one claim. Source claims declare `id
 - `blocked`: `reason`, typed `blocker`, and optional same-module `established` anchors with one
   `supporting_evidence` job.
 
-Only `isabelle.v1` produces evidence in 7.0. Therefore a C requirement can only be `blocked`; its
+Only `isabelle.v1` produces evidence in 7.1. Therefore a C requirement can only be `blocked`; its
 supporting Isabelle theorems remain formal facts, not C evidence.
 
 ## Jobs and trust policy
@@ -56,9 +56,10 @@ An Isabelle job declares only `id`, `adapter = "isabelle.v1"`, repository-qualif
 `session`, `timeout_seconds`, and `memory_mb`. It cannot declare argv, environment, capability, expected
 exit code, or arbitrary commands.
 
-An external trust policy binds ID, adapter, toolchain path/version/tree SHA-256, runtime ID, and
-bubblewrap version/binary SHA-256. The path is used locally but omitted from the contract; the remaining
-fields and policy digest are frozen into each active job.
+An external trust policy binds ID, adapter, toolchain path/version/tree SHA-256, and runtime ID. The
+path is used locally but omitted from the contract; the remaining fields and policy digest are frozen
+into each active job. The runtime ID covers externally reviewed filesystem, network, and hard resource
+isolation where those properties are required.
 
 ## Generated objects
 

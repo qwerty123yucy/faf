@@ -9,11 +9,12 @@ import shlex
 import shutil
 from pathlib import Path
 from typing import Any
+from xml.sax.saxutils import escape
 
 from .canonical import canonical_sha256, file_sha256, tree_sha256
 from .errors import AssuranceError
 from .receipt import verify_receipt
-from .runner import BubblewrapRunner, bwrap_identity
+from .runner import ProcessRunner
 
 
 AUDIT_SESSION = "FAF7_Isabelle_Audit"
@@ -37,7 +38,11 @@ def _audit_root(parent_session: str) -> str:
     )
 
 
-def _audit_theory(parent_session: str, anchors: list[dict[str, str]]) -> str:
+def _audit_theory(
+    parent_session: str,
+    anchors: list[dict[str, str]],
+    output_path: Path,
+) -> str:
     imports = sorted(
         {
             _isabelle_quote(f"{parent_session}.{anchor['theory']}")
@@ -103,7 +108,7 @@ fun audit_anchor (ident, expected_theory, theorem_name) =
 
 val rows = map audit_anchor specifications;
 val _ =
-  File.write (Path.explode "/workspace/output/audit.tsv")
+  File.write (Path.explode {_isabelle_quote(str(output_path))})
     (cat_lines rows ^ "\\n");
 \\<close>
 
@@ -118,11 +123,15 @@ def _available_thread_count() -> int:
         return max(1, os.cpu_count() or 1)
 
 
-def _sandbox_ref(path: str, repositories: dict[str, Path]) -> tuple[str, Path]:
+def _host_ref(path: str, repositories: dict[str, Path]) -> Path:
     repository, relative = path.split(":", 1)
     if repository not in repositories:
         raise AssuranceError(f"unknown repository in adapter path: {repository}")
-    return f"/workspace/repos/{repository}/{relative}", repositories[repository] / relative
+    root = repositories[repository].resolve()
+    resolved = (root / relative).resolve()
+    if not resolved.is_relative_to(root):
+        raise AssuranceError(f"adapter path escapes repository {repository}: {relative}")
+    return resolved
 
 
 def _write_log(output: Path, name: str, stdout: str, stderr: str) -> dict[str, str]:
@@ -131,26 +140,25 @@ def _write_log(output: Path, name: str, stdout: str, stderr: str) -> dict[str, s
     return {"path": name, "sha256": file_sha256(path)}
 
 
-def _fontconfig(toolchain_root: Path, audit: Path) -> dict[str, str]:
+def _fontconfig(toolchain_root: Path, audit: Path, home: Path) -> dict[str, str]:
     candidates = sorted((toolchain_root / "contrib").glob("isabelle_fonts-*/ttf-hinted"))
     if len(candidates) != 1:
         raise AssuranceError("accepted Isabelle toolchain must contain one isabelle_fonts component")
-    relative = candidates[0].relative_to(toolchain_root).as_posix()
     config = audit / "fonts.conf"
     config.write_text(
         "<?xml version=\"1.0\"?>\n"
         "<!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\">\n"
         "<fontconfig>\n"
         "  <include>/etc/fonts/fonts.conf</include>\n"
-        f"  <dir>/opt/isabelle/{relative}</dir>\n"
-        "  <cachedir>/home/runner/.cache/fontconfig</cachedir>\n"
+        f"  <dir>{escape(str(candidates[0].resolve()))}</dir>\n"
+        f"  <cachedir>{escape(str((home / '.cache/fontconfig').resolve()))}</cachedir>\n"
         "</fontconfig>\n",
         encoding="utf-8",
     )
     return {
-        "FONTCONFIG_FILE": "/workspace/audit/fonts.conf",
+        "FONTCONFIG_FILE": str(config.resolve()),
         "FONTCONFIG_PATH": "/etc/fonts",
-        "XDG_CACHE_HOME": "/home/runner/.cache",
+        "XDG_CACHE_HOME": str((home / ".cache").resolve()),
     }
 
 
@@ -218,22 +226,28 @@ def _parse_audit(path: Path, expected: dict[str, dict[str, str]]) -> list[dict[s
 def _source_closure(
     listing: str,
     materialized: dict[str, Path],
+    toolchain_root: Path,
 ) -> list[dict[str, str]]:
-    prefixes = {f"/workspace/repos/{ident}/": ident for ident in materialized}
+    roots = {ident: path.resolve() for ident, path in materialized.items()}
+    accepted_toolchain = toolchain_root.resolve()
     sources: dict[str, dict[str, str]] = {}
     for raw in listing.splitlines():
         value = raw.strip()
-        if not value.startswith("/workspace/repos/"):
+        path = Path(value)
+        if not path.is_absolute() or path.suffix != ".thy":
             continue
-        for prefix, repository in prefixes.items():
-            if value.startswith(prefix):
-                relative = value[len(prefix) :]
-                host_path = materialized[repository] / relative
-                if not host_path.is_file():
+        resolved = path.resolve()
+        for repository, root in roots.items():
+            if resolved.is_relative_to(root):
+                relative = resolved.relative_to(root).as_posix()
+                if not resolved.is_file():
                     raise AssuranceError(f"Isabelle listed missing local source: {value}")
                 ref = f"{repository}:{relative}"
-                sources[ref] = {"ref": ref, "sha256": file_sha256(host_path)}
+                sources[ref] = {"ref": ref, "sha256": file_sha256(resolved)}
                 break
+        else:
+            if not resolved.is_relative_to(accepted_toolchain):
+                raise AssuranceError(f"Isabelle used source outside bound repositories: {value}")
     return [sources[key] for key in sorted(sources)]
 
 
@@ -252,22 +266,35 @@ def run_isabelle_validation(
     output.mkdir(parents=True, exist_ok=False)
     home.mkdir(parents=True, exist_ok=False)
     audit.mkdir(parents=True, exist_ok=False)
+    repository_digests: dict[str, str] = {}
+    if verify_toolchain:
+        try:
+            repository_digests = {
+                ident: tree_sha256(path)
+                for ident, path in materialized.items()
+            }
+        except (OSError, ValueError) as exc:
+            raise AssuranceError(f"cannot measure materialized repositories: {exc}") from exc
     session = str(job["session"])
     (audit / "ROOT").write_text(_audit_root(session), encoding="utf-8")
     (audit / f"{AUDIT_THEORY}.thy").write_text(
-        _audit_theory(session, list(job.get("anchors", []))),
+        _audit_theory(
+            session,
+            list(job.get("anchors", [])),
+            output / "audit.tsv",
+        ),
         encoding="utf-8",
     )
-    font_environment = _fontconfig(Path(trust_policy["toolchain_root"]), audit)
-    runner = BubblewrapRunner(
-        Path(trust_policy["toolchain_root"]), materialized, home, output, audit
-    )
-    sandbox_root, _ = _sandbox_ref(str(job["session_root"]), materialized)
+    toolchain_root = Path(trust_policy["toolchain_root"]).resolve()
+    executable = toolchain_root / "bin" / "isabelle"
+    font_environment = _fontconfig(toolchain_root, audit, home)
+    runner = ProcessRunner(toolchain_root, home)
+    session_root = _host_ref(str(job["session_root"]), materialized)
     timeout = int(job["timeout_seconds"])
     memory = int(job["memory_mb"])
     threads = _available_thread_count()
     build_command = [
-        "/opt/isabelle/bin/isabelle",
+        str(executable),
         "build",
         "-b",
         "-o",
@@ -279,12 +306,12 @@ def run_isabelle_validation(
         "-o",
         f"timeout={timeout}",
         "-D",
-        sandbox_root,
+        str(session_root),
         str(job["session"]),
     ]
     build = runner.run(
         build_command,
-        cwd=sandbox_root,
+        cwd=session_root,
         timeout_seconds=timeout,
         memory_mb=memory,
         extra_env=font_environment,
@@ -306,15 +333,15 @@ def run_isabelle_validation(
         )
     listing = runner.run(
         [
-            "/opt/isabelle/bin/isabelle",
+            str(executable),
             "build",
             "-n",
             "-l",
             "-D",
-            sandbox_root,
+            str(session_root),
             str(job["session"]),
         ],
-        cwd=sandbox_root,
+        cwd=session_root,
         timeout_seconds=min(timeout, 300),
         memory_mb=memory,
         extra_env=font_environment,
@@ -322,9 +349,9 @@ def run_isabelle_validation(
     artifacts.append(_write_log(output, "sources.log", listing.stdout, listing.stderr))
     if listing.status != "completed":
         raise AssuranceError(f"Isabelle source listing {listing.status}")
-    sources = _source_closure(listing.stdout, materialized)
+    sources = _source_closure(listing.stdout, materialized, toolchain_root)
     audit_command = [
-        "/opt/isabelle/bin/isabelle",
+        str(executable),
         "build",
         "-o",
         "quick_and_dirty=false",
@@ -335,14 +362,14 @@ def run_isabelle_validation(
         "-o",
         f"timeout={timeout}",
         "-d",
-        sandbox_root,
+        str(session_root),
         "-D",
-        "/workspace/audit",
+        str(audit),
         AUDIT_SESSION,
     ]
     audit_run = runner.run(
         audit_command,
-        cwd=sandbox_root,
+        cwd=session_root,
         timeout_seconds=timeout,
         memory_mb=memory,
         extra_env=font_environment,
@@ -374,6 +401,19 @@ def run_isabelle_validation(
             raise AssuranceError(f"cannot remeasure Isabelle toolchain: {exc}") from exc
         if toolchain_digest != trust_policy.get("toolchain_sha256"):
             raise AssuranceError("Isabelle toolchain changed during assurance execution")
+        try:
+            changed_repositories = sorted(
+                ident
+                for ident, path in materialized.items()
+                if tree_sha256(path) != repository_digests.get(ident)
+            )
+        except (OSError, ValueError) as exc:
+            raise AssuranceError(f"cannot remeasure materialized repositories: {exc}") from exc
+        if changed_repositories:
+            raise AssuranceError(
+                "materialized repositories changed during assurance execution: "
+                f"{changed_repositories}"
+            )
     for anchor in anchors:
         if anchor["skip_proof"]:
             raise AssuranceError(
@@ -418,7 +458,6 @@ def run_isabelle_job(
         "contract_sha256": contract["content_sha256"],
         "adapter": "isabelle.v1",
         "toolchain": job["trust"],
-        "runner": {"kind": "bubblewrap.v1", **bwrap_identity()},
         **validation,
     }
     receipt["content_sha256"] = canonical_sha256(receipt)
