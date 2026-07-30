@@ -1,59 +1,56 @@
-# Working-tree development validation
+# Working-tree 开发验证
 
-## Purpose
+## 目的
 
-FAF release validation intentionally accepts only clean committed repositories. `check`, `freeze`,
-and `execute` all prepare an immutable Git candidate, so even the source-only check rejects a dirty
-working tree. During proof development this forces an agent either to create temporary commits or to
-run Isabelle outside FAF. The first adds avoidable friction; the second can drift from the qualified
-adapter's source checks, build settings, and theorem-anchor audit.
+FAF release validation 刻意只接受干净、已提交的 repository。`check`、`freeze` 和 `execute`
+都会准备 immutable Git candidate，因此即使只做 source check，也会拒绝 dirty working tree。
+在证明开发期间，这会迫使 agent 创建临时 commit，或者在 FAF 之外运行 Isabelle。前者增加
+无谓摩擦；后者可能偏离 qualified adapter 的 source check、build setting 和 theorem-anchor
+audit。
 
-## Bounded development command
+## 克制的 development command
 
-`faf7 develop` validates the current working tree without producing evidence. It:
+`faf7 develop` 验证当前 working tree，但不产生 evidence。它会：
 
-- loads the current manifests and declared source files, including uncommitted declared inputs;
-- performs the normal source, module, import, claim, and prohibited-command checks;
-- builds active Isabelle sessions with proofs enabled and the same qualified adapter restrictions;
-- audits the declared theorem anchors through the same trusted child-session mechanism;
-- returns a conventional success or failure status and retains only explicitly requested local logs;
-- identifies every result as development validation that is not release evidence.
+- 加载当前 manifest 和声明的 source file，包括尚未提交的已声明 input；
+- 执行通常的 source、module、import、claim 和 prohibited-command check；
+- 在 proofs enabled 的情况下构建 active Isabelle session，并沿用 qualified adapter 的限制；
+- 通过相同的受信任 child-session mechanism 审计声明的 theorem anchor；
+- 返回常规 success/failure status，并且只保留明确请求的本地 log；
+- 明确标识所有结果都是 development validation，而不是 release evidence。
 
-The command does not freeze a contract, issue a receipt, build a release bundle, validate a parent
-transition, or assign an accepted claim outcome. It must not create a synthetic commit or tree identity.
-No output from the development path may be accepted by `faf7 verify`.
-It checks the configured Isabelle version but skips the release path's full-toolchain tree
-measurements.
+该命令不冻结 contract、不签发 receipt、不构建 release bundle、不验证 parent transition，也
+不赋予 accepted claim outcome。它不得创建 synthetic commit 或 tree identity。development
+路径的任何 output 都不能被 `faf7 verify` 接受。它会检查配置的 Isabelle version，但跳过
+release 路径的完整 toolchain tree measurement。
 
-## Release boundary
+## Release 边界
 
-The existing release path remains unchanged: `freeze` and `execute` require clean repositories,
-materialize exact Git blobs, bind repository commits and trees, and produce the only admissible
-receipts. A successful development run means only that the current working state passes the same
-available proof checks; it says nothing about immutable identity, release continuity, producer
-authentication, or C refinement.
+现有 release 路径保持不变：`freeze` 和 `execute` 要求 repository 干净，物化确切 Git blob，
+绑定 repository commit/tree，并产生唯一可接受的 receipt。成功的 development run 只表示
+当前 working state 通过了同一组可用 proof check；它不说明 immutable identity、release
+continuity、producer authentication 或 C refinement。
 
-## Enforced acceptance boundary
+## 强制执行的 acceptance boundary
 
-Tests establish that:
+测试建立以下事实：
 
-1. a dirty proof working tree containing a valid change can be checked without a temporary commit;
-2. malformed manifests, prohibited Isabelle commands, proof failures, and missing theorem anchors fail
-   with a nonzero status;
-3. the development path cannot emit a contract, receipt, or bundle accepted by release verification;
-4. uncommitted inputs are never mislabeled with the repository's current `HEAD`; and
-5. the existing clean-commit release and receipt tests remain unchanged and pass.
+1. 包含有效修改的 dirty proof working tree 无需临时 commit 即可检查；
+2. malformed manifest、prohibited Isabelle command、proof failure 和 missing theorem
+   anchor 都会以非零状态失败；
+3. development 路径无法产生可被 release verification 接受的 contract、receipt 或 bundle；
+4. uncommitted input 永远不会被错误标记为 repository 当前 `HEAD`；以及
+5. 现有 clean-commit release 和 receipt test 保持不变并通过。
 
-This command is a development convenience, not a second assurance workflow or an exception to release
-closure.
+此命令是开发便利，不是第二套 assurance workflow，也不是 release closure 的例外。
 
-## Checkpoint cadence
+## Checkpoint 节奏
 
-A project may accumulate several checked proof or implementation commits between releases. There is no
-receipt per commit: each successful `develop` run validates only the then-current working state, while
-the next release validates and binds the complete candidate against its immediate parent.
+项目可以在两次 release 之间积累多个经过检查的 proof 或 implementation commit。不会为每个
+commit 产生 receipt：每次成功的 `develop` 只验证当时的 working state，而下一次 release
+会相对于直接 parent 验证并绑定完整 candidate。
 
-Release often enough that the parent-to-candidate Git and contract delta remains reviewable and
-recoverable, but not mechanically after every property. The project chooses that cadence. Git records
-the intervening source commits; the parent and candidate contracts record the exact repositories,
-inputs, claims, anchors, and governed boundary at the two accepted checkpoints.
+Release 的频率应使 parent-to-candidate 的 Git/contract delta 仍可审查、可恢复，但不必机械
+地在每个 property 后 release。这个节奏由项目决定。Git 记录中间 source commit；parent 和
+candidate contract 记录两个 accepted checkpoint 上确切的 repository、input、claim、
+anchor 和 governed boundary。

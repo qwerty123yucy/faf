@@ -1,4 +1,4 @@
-# Project and formal refinement
+# 项目与形式化 refinement
 
-The model represents target and acknowledged processors as sets. A return state is synchronous
-when every target is acknowledged. The formal theorem proves this implication.
+模型把目标 processor 和已确认 processor 表示为集合。当每个目标都已确认时，return state
+是同步的。formal theorem 证明这个蕴含关系。

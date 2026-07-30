@@ -1,4 +1,3 @@
-# Original requirement
+# 原始需求
 
-A synchronous cross-CPU operation returns only after every selected processor has completed the
-requested operation.
+同步跨 CPU 操作只有在每个选定 processor 都完成所请求的操作后才能返回。

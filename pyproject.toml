@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "formal-assurance-framework"
-version = "7.1.1"
-description = "Closed-contract formal assurance orchestration"
+version = "7.1.2"
+description = "闭合 contract 的形式化保障编排框架"
 requires-python = ">=3.11"
 license = {text = "MIT"}
 

@@ -1,70 +1,71 @@
 # Source schema
 
-All TOML sources use `schema_version = 1`; unknown fields are errors. This schema is only FAF 7.1 and
-has no compatibility or migration path. FAF 7.1 removes the FAF 7.0 Bubblewrap policy and receipt
-fields, so a project moving from 7.0 starts a new initial frontier.
+所有 TOML source 都使用 `schema_version = 1`；未知字段一律报错。此 schema 只属于 FAF 7.1，
+没有 compatibility 或 migration path。FAF 7.1 移除了 FAF 7.0 的 Bubblewrap policy 和
+receipt 字段，因此从 7.0 迁移的项目应开启新的 initial frontier。
 
 ## `baseline.toml`
 
-The baseline declares framework version, baseline and active-profile IDs, manifest paths, explicit job
-references, repositories, and the current transition. Exactly one proof repository uses `clean-head`.
-Implementation and support repositories use full Git commit IDs. Every repository must be clean.
+Baseline 声明 framework version、baseline/active-profile ID、manifest path、显式 job
+reference、repository 和当前 transition。恰有一个 proof repository 使用 `clean-head`；
+implementation 和 support repository 使用完整 Git commit ID。每个 repository 都必须干净。
 
-`change.parent` is `initial` or the previous accepted bundle SHA-256. Requirement transition records
-contain `id`, a repository-qualified external decision artifact, and `reason`. Implementation transition
-records contain `repository`, `reason`, and optional diagnostic bundle SHA-256. Old and new commits are
-derived from parent and current contracts. Decision artifacts are inputs to that transition but are not
-part of the persistent governed projection.
+`change.parent` 是 `initial` 或前一个 accepted bundle 的 SHA-256。Requirement transition
+record 包含 `id`、repository-qualified external decision artifact 和 `reason`。
+Implementation transition record 包含 `repository`、`reason` 和可选的 diagnostic bundle
+SHA-256。旧/新 commit 从 parent/current contract 推导。Decision artifact 是该 transition
+的输入，但不属于持久 governed projection。
 
 ## `requirements.toml`
 
-A profile has `id` and protected `source`. A subject has `id`, protected `source`, and implementation
-`repositories`. Original requirements have only `id`, `level`, and protected `source`. Project
-requirements declare a non-empty `parents` array of original requirements and bind profile and subject.
-Formal requirements declare a non-empty `parents` array of project requirements with the same profile
-and subject, and add target `formal` or `c`. These arrays are the complete cross-level correspondence;
-there is no separate relationship object or relation type.
+Profile 包含 `id` 和受保护的 `source`。Subject 包含 `id`、受保护的 `source` 和
+implementation `repositories`。Original requirement 只包含 `id`、`level` 和受保护的
+`source`。Project requirement 声明一个非空 `parents` array，指向 original requirement，
+并绑定 profile 和 subject。Formal requirement 声明一个非空 `parents` array，指向具有相同
+profile/subject 的 project requirement，并增加 `formal` 或 `c` target。这些 array 是完整的
+跨层 correspondence；不存在单独的 relationship object 或 relation type。
 
-Only the active profile's exact formal/project/original lineage and subjects enter the contract. Derived
-project/formal sources remain proof inputs, but their identities and wording are not governed authority.
+只有 active profile 的确切 formal/project/original lineage 及其 subject 会进入 contract。
+派生的 project/formal source 仍是 proof input，但它们的 identity 和 wording 不是 governed
+authority。
 
 ## `modules.toml`
 
-Each module has `id`, non-empty repository-qualified `theories`, theory-name `public`, and module
-`dependencies`. Theory ownership is unique, dependencies are acyclic, and a direct cross-module import
-must name a public theory of a declared dependency.
+每个 module 包含 `id`、非空的 repository-qualified `theories`、以 theory name 表示的
+`public`，以及 module `dependencies`。Theory ownership 唯一，dependency 无环；直接的跨
+module import 必须指向已声明 dependency 的 public theory。
 
-Theory files may not use proof escapes, embedded Isabelle/ML or setup commands, syntax-translation code,
-custom method/simproc setup, or oracle declarations.
+Theory file 不得使用 proof escape、embedded Isabelle/ML 或 setup command、
+syntax-translation code、custom method/simproc setup 或 oracle declaration。
 
 ## `claims.toml`
 
-Every active formal requirement has exactly one claim. Source claims declare `id`, `module`,
-`requirement`, `outcome`, and `summary`; profile, subject, and target are derived from the requirement.
+每个 active formal requirement 恰有一个 claim。Source claim 声明 `id`、`module`、
+`requirement`、`outcome` 和 `summary`；profile、subject 和 target 从 requirement 派生。
 
-- `proved`: `evidence` job and `proof = { theory, theorem }`;
-- `refuted`: `evidence`, `reason`, and `refutation = { theory, theorem }`;
-- `blocked`: `reason`, typed `blocker`, and optional same-module `established` anchors with one
-  `supporting_evidence` job.
+- `proved`：包含 `evidence` job 和 `proof = { theory, theorem }`；
+- `refuted`：包含 `evidence`、`reason` 和 `refutation = { theory, theorem }`；
+- `blocked`：包含 `reason`、typed `blocker`，以及可选的同 module `established` anchor 和一个
+  `supporting_evidence` job。
 
-Only `isabelle.v1` produces evidence in 7.1. Therefore a C requirement can only be `blocked`; its
-supporting Isabelle theorems remain formal facts, not C evidence.
+7.1 只有 `isabelle.v1` 能产生 evidence。因此 C requirement 只能是 `blocked`；其 supporting
+Isabelle theorem 仍是 formal fact，不是 C evidence。
 
-## Jobs and trust policy
+## Job 与 trust policy
 
-An Isabelle job declares only `id`, `adapter = "isabelle.v1"`, repository-qualified `session_root`,
-`session`, `timeout_seconds`, and `memory_mb`. It cannot declare argv, environment, capability, expected
-exit code, or arbitrary commands.
+Isabelle job 只声明 `id`、`adapter = "isabelle.v1"`、repository-qualified `session_root`、
+`session`、`timeout_seconds` 和 `memory_mb`。它不能声明 argv、environment、capability、
+expected exit code 或任意 command。
 
-An external trust policy binds ID, adapter, toolchain path/version/tree SHA-256, and runtime ID. The
-path is used locally but omitted from the contract; the remaining fields and policy digest are frozen
-into each active job. The runtime ID covers externally reviewed filesystem, network, and hard resource
-isolation where those properties are required.
+External trust policy 绑定 ID、adapter、toolchain path/version/tree SHA-256 和 runtime ID。
+本地使用 path，但 contract 会省略它；其余字段和 policy digest 会冻结进每个 active job。
+当 filesystem、network 和硬资源隔离是必要属性时，由 runtime ID 覆盖这些经过外部审查的
+属性。
 
-## Generated objects
+## 生成对象
 
-Contracts, receipts, and bundles are strict canonical JSON with internal SHA-256. A contract contains
-the active semantic closure, exact repository commits/trees and input hashes, derived governed
-projection, jobs, trust policies, isolation policy, and transition. Receipts contain structured adapter
-evidence and artifact hashes. A release bundle embeds the contract, receipts, claims, transition,
-immediate parent, timestamp, and verification status.
+Contract、receipt 和 bundle 是带内部 SHA-256 的严格 canonical JSON。Contract 包含 active
+semantic closure、确切 repository commit/tree 和 input hash、派生 governed projection、
+job、trust policy、isolation policy 和 transition。Receipt 包含 structured adapter evidence
+和 artifact hash。Release bundle 嵌入 contract、receipt、claim、transition、直接 parent、
+timestamp 和 verification status。

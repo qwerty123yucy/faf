@@ -1,65 +1,63 @@
-# Architecture
+# 架构
 
-FAF 7 uses five source manifest kinds: baseline, requirements, modules, claims, and typed jobs. Generated
-contracts, receipts, logs, and bundles remain outside the proof repository. There is no legacy reader,
-generic entity graph, user-defined executor, model registry, or workflow state machine.
+FAF 7 使用五类 source manifest：baseline、requirements、modules、claims 和 typed jobs。
+生成的 contract、receipt、log 和 bundle 保存在 proof repository 之外。框架没有 legacy
+reader、generic entity graph、user-defined executor、model registry 或 workflow state machine。
 
-The command path is deliberately linear:
+命令路径刻意保持线性：
 
-1. capture clean repository commits and trees from the bootstrap baseline;
-2. materialize exact Git blobs without archive attributes or ambient files;
-3. parse and validate the project only from that immutable candidate;
-4. freeze the active semantic closure into a canonical contract;
-5. independently reconstruct and validate the serialized contract;
-6. execute built-in adapters under the externally accepted runtime;
-7. validate typed receipts and the immediate release transition;
-8. emit an immutable bundle for external acceptance.
+1. 从 bootstrap baseline 捕获干净 repository 的 commit 和 tree；
+2. 物化确切 Git blob，不应用 archive attribute，也不引入 ambient file；
+3. 只从这个 immutable candidate 解析并验证项目；
+4. 将 active semantic closure 冻结为 canonical contract；
+5. 独立重建并验证 serialized contract；
+6. 在外部接受的 runtime 下执行 built-in adapter；
+7. 验证 typed receipt 和直接 release transition；
+8. 输出 immutable bundle，交由外部 acceptance。
 
-The separate `develop` command reads the current working tree and reuses the source checks, proof build,
-and theorem-anchor audit without entering this release path. It emits no contract, receipt, bundle, or
-accepted outcome, and its optional logs are not evidence.
+独立的 `develop` 命令读取当前 working tree，复用 source check、proof build 和 theorem-anchor
+audit，但不进入 release 路径。它不输出 contract、receipt、bundle 或 accepted outcome；可选
+log 也不是 evidence。
 
-The source loader provides authoring diagnostics. The pure contract validator does not trust its
-conclusions: it reconstructs active requirement lineage, governed projection, modules, claims, jobs,
-anchors, and trust-policy hashes from the serialized object. This is the intentional semantic
-duplication; other layers stay procedural.
+Source loader 提供 authoring diagnostic。Pure contract validator 不信任它的结论，而是从
+serialized object 重建 active requirement lineage、governed projection、module、claim、job、
+anchor 和 trust-policy hash 并再次验证。这是有意保留的 semantic duplication；其他层保持
+procedural。
 
-The Isabelle adapter builds with proofs enabled and saves a temporary session heap. It selects the build
-thread count from the executing process's CPU affinity, with a host CPU-count fallback. The actual
-invocation is retained in the receipt-bound build log as opaque execution evidence, without adding
-tool-parameter semantics to the receipt schema. The build's cumulative CPU safety envelope scales with
-that parallelism while the job timeout remains a wall-clock deadline.
+Isabelle adapter 在 proofs enabled 的情况下构建，并保存临时 session heap。它优先依据执行
+进程的 CPU affinity 选择 build thread 数量，无法取得时才回退到 host CPU count。实际调用
+作为不透明 execution evidence 保留在由 receipt 绑定的 build log 中，不向 receipt schema
+加入 tool-parameter 语义。build 的累计 CPU safety envelope 随并行度扩展，而 job timeout
+仍是 wall-clock deadline。
 
-The trusted core launches only its fixed adapter argv, with a fresh HOME/cache, a constructed
-environment, process-group timeout handling, and address-space, CPU, file-size, and descriptor limits.
-It does not create user, mount, or network namespaces. Filesystem, network, and hard resident-memory
-isolation are properties of the accepted external runtime identity, not claims made by the process
-runner.
+Trusted core 只启动固定 adapter argv，并提供全新的 HOME/cache、构造的 environment、
+process-group timeout handling，以及 address-space、CPU、file-size 和 descriptor limit。
+它不创建 user、mount 或 network namespace。filesystem、network 和硬 resident-memory
+isolation 是接受的 external runtime identity 的属性，不是 process runner 声称的属性。
 
-The trusted core then generates a fixed child session that imports only the contracted anchor theories.
-Its ML audit obtains the named kernel theorems and uses Isabelle's `Thm_Deps` interface to inspect the
-transitive dependency and oracle metadata retained in their proof bodies. Candidate theories cannot
-replace this audit because embedded ML, setup hooks, translations, and oracle declarations are rejected
-before execution. The receipt binds the actual theorem, proposition, derivation identity, dependency
-names, oracle status, and local source closure. Missing anchors, oracles, undeclared local theories, or
-changed theory hashes fail the job. Isabelle heaps, databases, and audit inputs are temporary working
-state and are removed after a successful audit; only receipt-listed outputs remain.
+Trusted core 随后生成固定 child session，只 import contract 中的 anchor theory。其 ML audit
+取得命名的 kernel theorem，并使用 Isabelle 的 `Thm_Deps` interface 检查 proof body 保留的
+transitive dependency 和 oracle metadata。Candidate theory 无法替换该 audit，因为 embedded
+ML、setup hook、translation 和 oracle declaration 在执行前即被拒绝。receipt 绑定实际
+theorem、proposition、derivation identity、dependency name、oracle status 和 local source
+closure。缺失 anchor、存在 oracle、出现未声明 local theory 或 theory hash 变化都会使 job
+失败。Isabelle heap、database 和 audit input 是临时工作状态；成功 audit 后会删除，只保留
+receipt 列出的 output。
 
-Candidate assurance theories may not embed Isabelle/ML, setup hooks, custom method implementations,
-syntax-translation code, or oracles. This keeps executable extensions in the reviewed toolchain rather
-than treating proof-source code as part of the kernel TCB. The kernel-metadata audit remains a second line of
-defense.
+Candidate assurance theory 不得嵌入 Isabelle/ML、setup hook、custom method implementation、
+syntax-translation code 或 oracle。这样，可执行扩展会留在经审查的 toolchain 中，而不会把
+proof-source code 当作 kernel TCB 的一部分。kernel-metadata audit 仍是第二道防线。
 
-Modules own theories, not people or generic entities. Direct cross-module imports require an explicit
-acyclic dependency and a public provider theory. Isabelle transitive imports are not hidden, so public
-theories should be small semantic contracts; this convention is guidance rather than a second module
-system.
+Module 拥有 theory，而不拥有人员或通用 entity。直接跨 module import 需要显式、无环的
+dependency，并且被 import 的 provider theory 必须是 public。Isabelle 的 transitive import
+不会被隐藏，因此 public theory 应是小型 semantic contract；这一约定是 guidance，不是第二
+套 module system。
 
-The installed `faf7` Python package is the versioned trusted core. Its code manifest is checked at
-runtime and its digest is recorded in new contracts. The full source release, including documentation,
-examples, and tests, has a separate distribution manifest. Historical bundles are verified with their
-recorded FAF release. A new release may validate an immediate parent only while its schema remains
-accepted; an incompatible schema starts a new initial frontier instead of adding a legacy reader.
+已安装的 `faf7` Python package 是带版本的 trusted core。运行时会检查其 code manifest，并
+将 digest 记录到新 contract。包含文档、example 和 test 的完整 source release 使用独立的
+distribution manifest。历史 bundle 应使用其中记录的 FAF release 验证。只有 schema 仍被
+接受时，新 release 才能验证直接 parent；不兼容 schema 应开启新的 initial frontier，而
+不是增加 legacy reader。
 
-FAF 7.1 intentionally has no C adapter. A C claim can bind implementation commits and retain proved
-formal facts, but cannot be promoted by a hand-written model or an unverifiable fidelity declaration.
+FAF 7.1 刻意不提供 C adapter。C claim 可以绑定 implementation commit，并保留已经证明的
+formal fact，但不能凭手写 model 或不可验证的 fidelity declaration 被提升。

@@ -1,57 +1,53 @@
-# Constitution
+# 宪章
 
-## Authority and freedom
+## 权威与自由度
 
-Approved original intent constrains every lower layer. A proof may not be obtained by silently
-strengthening caller obligations, shrinking the supported subject, changing the target, or treating
-an implementation-informed model as the implementation itself.
+获准的原始意图约束所有下层。不得通过悄然加强调用者义务、缩小支持范围、改变 target，或把
+implementation-informed model 当作 implementation 本身来获得证明。
 
-The governed boundary is a derived projection of original requirement sources, the active profile,
-active subjects and their implementation repositories, and the obligations identified by
-`(original, profile, subject, target)`. Changing that projection requires external decision evidence.
-The decision artifact is transition evidence; it is not persistent governed state.
+受治理边界是以下内容的派生投影：原始需求源、active profile、active subject 及其
+implementation repository，以及由 `(original, profile, subject, target)` 确定的义务。改变
+这一投影需要外部 decision evidence。decision artifact 是 transition evidence，不是持久的
+governed state。
 
-Everything between that boundary and C implementation is agent-maintained derived work. Project and
-formal requirements, assumptions, state models, interfaces, lemmas, locales, and proof structure may
-be corrected or refactored without recording their edit history. They must remain faithful to the
-governed intent. The framework cannot mechanically decide whether a premise is reasonable or a model
-is faithful.
+受治理边界与 C implementation 之间的所有内容，都是由 agent 维护的派生工作。项目需求和
+形式化需求、假设、状态模型、接口、引理、locale 和证明结构都可以修正或重构，无需记录其编辑
+历史；但它们必须始终忠实于受治理意图。框架无法机械判断某个 premise 是否合理，也无法机械
+判断某个 model 是否忠实。
 
-Changing an implementation requires external permission, a real repository commit, and a transition
-record binding the repository and reason. The framework records authority; it does not grant it.
+修改 implementation 需要外部许可、真实 repository commit，以及绑定 repository 和理由的
+transition record。框架记录权威，但不授予权威。
 
-## Outcomes
+## 结果
 
-Every active formal requirement has exactly one final claim:
+每个 active formal requirement 恰有一个最终 claim：
 
-- `proved`: accepted evidence establishes the declared formal target;
-- `refuted`: accepted evidence establishes a contradiction or replayable counterexample theorem;
-- `blocked`: neither conclusion is established.
+- `proved`：接受的 evidence 建立了所声明的 formal target；
+- `refuted`：接受的 evidence 建立了矛盾或可重放的 counterexample theorem；
+- `blocked`：以上两种结论都未建立。
 
-Operational errors and timeouts are not refutations. A blocked claim contains no target evidence. It
-may list separately proved `established` theorems and their supporting evidence. An unproved target is
-never available as a downstream fact; conditional knowledge remains a theorem with explicit premises.
+运行错误和 timeout 不是 refutation。blocked claim 不包含 target evidence，但可以单独列出
+已经证明的 `established` theorem 及其 supporting evidence。未证明的 target 永远不能作为
+下游事实；条件性知识必须保持为带有显式 premises 的 theorem。
 
-## Formal and C targets
+## Formal target 与 C target
 
-A `formal` target says only that the named Isabelle theorem was checked for the exact committed input
-and accepted tool policy.
+`formal` target 只表示：对于确切的已提交输入和接受的 tool policy，命名的 Isabelle theorem
+已经过检查。
 
-A `c` target binds the relevant implementation repository commits. FAF 7.1 has no qualified C
-semantics/refinement adapter, so a C target cannot be `proved` or `refuted`; it remains `blocked`.
-Implementation-informed Isabelle theorems may still be recorded as `established` formal facts.
+`c` target 绑定相关 implementation repository commit。FAF 7.1 没有合格的 C
+semantics/refinement adapter，因此 C target 不能是 `proved` 或 `refuted`，只能保持
+`blocked`。implementation-informed Isabelle theorem 仍可记录为 `established` formal fact。
 
-Agents modeling C are expected to follow the actual C semantics relevant to the property: data widths,
-overflow, memory and concurrency behavior, control flow, and environmental assumptions. Non-obvious
-abstractions or constraints should be explained beside the model or theorem. This is review guidance,
-not a machine-enforced claim of C/model equivalence.
+Agent 在建模 C 时，应遵循与属性相关的实际 C 语义，包括数据宽度、溢出、内存与并发行为、
+控制流和环境假设。应在 model 或 theorem 附近解释不显然的抽象或约束。这是审查指导，不是
+机器强制的 C/model 等价 claim。
 
-## Release closure
+## Release 闭包
 
-Accepted execution starts from clean committed repositories, materializes exact Git tree blobs,
-excludes ignored and untracked state, executes every active evidence job, and verifies the complete
-contract, receipt, and immediate parent transition. Full release is the correctness rule; manual
-impact selection is not.
+接受的执行从干净的已提交仓库开始，物化确切的 Git tree blob，排除 ignored 和 untracked
+状态，执行每个 active evidence job，并验证完整 contract、receipt 和直接父 transition。
+完整 release 是正确性规则；手工 impact selection 不是。
 
-Content hashes provide identity and mutation detection, not producer authentication. Signing,
-authorization, and append-only storage belong to the external acceptance boundary.
+内容哈希提供 identity 和 mutation detection，不提供 producer authentication。签名、授权
+和 append-only storage 属于外部 acceptance boundary。

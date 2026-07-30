@@ -1,32 +1,32 @@
-# Pluggable repository bindings and proof-source reuse
+# 可插拔 repository binding 与 proof-source 复用
 
-## Status
+## 状态
 
-This is a deferred design proposal. FAF 7.1 does not implement it, and this document changes no
-source schema, command, adapter, contract, receipt, or release behavior. Implementation should wait
-for a concrete second assurance project that needs to reuse an existing proof repository.
+这是一个延后设计提案。FAF 7.1 未实现它；本文档不改变 source schema、command、adapter、
+contract、receipt 或 release behavior。应等待第二个确实需要复用现有 proof repository 的
+assurance project 出现后，再考虑实现。
 
-## Problem
+## 问题
 
-The current baseline combines three different concerns in each repository declaration:
+当前 baseline 在每个 repository declaration 中混合了三种不同 concern：
 
-- the logical repository identity used by requirements and evidence;
-- the local filesystem path used by one workspace; and
-- the exact revision selected for one release.
+- requirement 和 evidence 使用的 logical repository identity；
+- 某个 workspace 使用的 local filesystem path；以及
+- 某次 release 选择的 exact revision。
 
-FAF can bind several implementation and support repositories, but exactly one proof repository owns
-the project and an Isabelle job has one session root. A later project such as
-`xvisor-acrndm-faf` can bind both implementation repositories, but it cannot naturally rebuild and
-extend an existing `xvisor-faf` Isabelle session. The practical fallback is to copy or migrate theory
-sources, which loses repository-level proof reuse and creates avoidable divergence.
+FAF 可以绑定多个 implementation/support repository，但恰有一个 proof repository 拥有项目，
+且一个 Isabelle job 只有一个 session root。未来的 `xvisor-acrndm-faf` 等项目可以同时绑定
+两个 implementation repository，却无法自然地重建并扩展现有 `xvisor-faf` Isabelle session。
+实际退路只能是复制或迁移 theory source，这会丢失 repository-level proof reuse，并造成
+不必要的分叉。
 
-## Desired model
+## 期望模型
 
-An assurance project should declare logical repository slots. An execution-time binding should map
-each slot to one local Git repository. Official validation should capture the clean repository's exact
-commit and tree and omit the local path from evidence semantics.
+Assurance project 应声明 logical repository slot。execution-time binding 再把每个 slot 映射
+到一个 local Git repository。正式验证应捕获干净 repository 的 exact commit/tree，并从
+evidence semantics 中排除 local path。
 
-For example, a project may declare:
+例如，项目可以声明：
 
 ```toml
 [[repositories]]
@@ -42,7 +42,7 @@ id = "xvisor-proof"
 role = "support"
 ```
 
-A local binding supplied outside the proof source repository may select:
+在 proof source repository 外提供的 local binding 可以选择：
 
 ```toml
 [[bindings]]
@@ -58,14 +58,14 @@ id = "xvisor-proof"
 path = "../xvisor-faf"
 ```
 
-The binding syntax and transport are intentionally unsettled. A typed external file and repeatable
-CLI option are both plausible; neither should be added until the complete boundary is reviewed.
+Binding syntax 和 transport 有意保持未定。typed external file 和可重复 CLI option 都可能
+合理；在完整边界接受审查之前，不应加入其中任何一种。
 
-## Proof reuse
+## Proof 复用
 
-Proof reuse should be source- and session-based. A composite project should be able to register an
-exact `xvisor-faf` support commit, rebuild its exported Isabelle session inside the same qualified
-adapter execution, and extend that session with its own theories:
+Proof reuse 应基于 source 和 session。Composite project 应能登记一个确切的 `xvisor-faf`
+support commit，在同一次 qualified adapter execution 中重建它导出的 Isabelle session，
+并用自己的 theory 扩展该 session：
 
 ```text
 xvisor-faf@XP
@@ -75,26 +75,26 @@ xvisor-acrndm-faf@P
   builds XVisor_ACRNDM = XVisor_Guest_Recovery +
 ```
 
-The adapter must discover only explicitly bound, repository-qualified session roots. It must rebuild
-the dependency under the accepted toolchain and audit the final theorem's kernel dependencies. It
-must not load an ambient heap or turn a prior JSON receipt into an Isabelle assumption.
+Adapter 只能发现显式绑定、repository-qualified 的 session root。它必须在接受的 toolchain
+下重建 dependency，并审计最终 theorem 的 kernel dependency；不得加载 ambient heap，也
+不得把先前 JSON receipt 变成 Isabelle assumption。
 
-Reusable proof modules should expose stable public contract or engineering theories. A consuming
-project owns its own original, project, and formal requirements, combined-system boundary, claims,
-and implementation mapping. It reuses the established formal theory; it does not inherit another
-project's requirement authority or receipt identity.
+Reusable proof module 应导出稳定的 public contract 或 engineering theory。Consumer project
+拥有自己的 original/project/formal requirement、combined-system boundary、claim 和
+implementation mapping。它复用已经建立的 formal theory，但不继承另一项目的 requirement
+authority 或 receipt identity。
 
-## Repository closure
+## Repository 闭包
 
-Repository binding should be derived rather than repeated on individual theorems.
+Repository binding 应派生得到，而不是在每个 theorem 上重复。
 
-- A claim reaches implementation repository IDs through its formal requirement and subject.
-- A proof job reaches proof and support repository IDs through its actual declared theory and
-  Isabelle source closure.
-- A job receipt binds the union of those exact repositories.
-- A release bundle binds the complete repository closure of the assurance instance.
+- Claim 通过 formal requirement 和 subject 到达 implementation repository ID。
+- Proof job 通过实际声明的 theory 和 Isabelle source closure 到达 proof/support
+  repository ID。
+- Job receipt 绑定这些 repository 的并集。
+- Release bundle 绑定 assurance instance 的完整 repository closure。
 
-For a composite XVisor and ACRN-DM theorem, the resulting receipt may therefore bind:
+因此，一个组合 XVisor/ACRN-DM theorem 的 receipt 可以绑定：
 
 ```text
 composite-proof@P
@@ -103,50 +103,46 @@ xvisor@X
 acrndm@A
 ```
 
-Each entry records role, commit, and tree. Local paths are operational inputs, not evidence identity.
+每个条目记录 role、commit 和 tree。Local path 是 operational input，不是 evidence identity。
 
-## Release and development boundaries
+## Release 与 development 边界
 
-Official validation must continue to require that every bound repository is a clean Git root. All
-commits and trees must be captured before materialization, and every normative input must come from
-those captured Git blobs.
+正式验证必须继续要求所有绑定 repository 都是干净 Git root。所有 commit/tree 都必须在
+materialization 前捕获，所有 normative input 都必须来自捕获的 Git blob。
 
-Changing an implementation binding remains an implementation transition and requires the existing
-authority record. Changing derived proof or support source produces a new contract and receipt but
-does not create implementation authority. A development-only path may use an uncommitted proof tree,
-but it cannot issue evidence.
+改变 implementation binding 仍是 implementation transition，需要现有 authority record。
+改变 derived proof/support source 会产生新的 contract 和 receipt，但不会创造 implementation
+authority。development-only 路径可以使用 uncommitted proof tree，但不能签发 evidence。
 
-FAF still cannot decide whether an Isabelle model faithfully describes a newly bound implementation
-revision. Requirements, subject boundaries, implementation mapping, and review discipline retain
-that responsibility.
+FAF 仍无法判断 Isabelle model 是否忠实描述新绑定的 implementation revision。Requirement、
+subject boundary、implementation mapping 和 review discipline 继续承担这一责任。
 
-## Non-goals
+## 非目标
 
-This proposal does not add:
+本提案不增加：
 
-- repository cloning, fetching, remote URL identity, or dependency resolution;
-- Git submodule acceptance;
-- a proof package registry or general assurance graph;
-- profile inheritance or composition;
-- trust in a prior receipt as a theorem premise;
-- automatic C/model fidelity;
-- compatibility readers for an incompatible source schema.
+- repository cloning、fetching、remote URL identity 或 dependency resolution；
+- Git submodule acceptance；
+- proof package registry 或 general assurance graph；
+- profile inheritance 或 composition；
+- 把先前 receipt 当作 theorem premise 的信任；
+- 自动 C/model fidelity；
+- incompatible source schema 的 compatibility reader。
 
-If adopted in an incompatible FAF release, projects start a new initial frontier under the normal
-version policy.
+如果在不兼容 FAF release 中采纳，项目应按照常规 version policy 开启新的 initial frontier。
 
-## Minimum acceptance scenario
+## 最小 acceptance scenario
 
-An implementation is justified only when one integration fixture establishes all of the following:
+只有一个 integration fixture 能建立以下全部事实时，实现才有充分依据：
 
-1. `xvisor-faf` remains independently buildable and receiptable.
-2. `xvisor-acrndm-faf` imports and rebuilds the exported XVisor session without copying its theories.
-3. The composite theorem is audited in one qualified adapter execution.
-4. Its receipt binds the composite proof, XVisor proof, XVisor implementation, and ACRN-DM
-   implementation commits and trees.
-5. Changing any used proof or implementation repository invalidates the frozen binding.
-6. An undeclared repository, session root, theory, ambient heap, dirty official input, or mismatched
-   revision is rejected.
-7. Development validation remains explicitly non-evidentiary.
+1. `xvisor-faf` 仍能独立 build 并产生 receipt。
+2. `xvisor-acrndm-faf` 不复制 theory，直接 import 并重建导出的 XVisor session。
+3. Composite theorem 在一次 qualified adapter execution 中完成 audit。
+4. Receipt 绑定 composite proof、XVisor proof、XVisor implementation 和 ACRN-DM
+   implementation 的 commit/tree。
+5. 改变任何实际使用的 proof 或 implementation repository 都会使 frozen binding 失效。
+6. 未声明 repository、session root、theory、ambient heap、dirty official input 或 revision
+   mismatch 会被拒绝。
+7. Development validation 始终明确为非证据结果。
 
-Until this scenario exists, retain the current FAF 7 repository and session model.
+在这一 scenario 出现之前，保留当前 FAF 7 repository/session model。

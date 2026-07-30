@@ -1,5 +1,5 @@
 schema_version = 1
-framework_version = "7.1.1"
+framework_version = "7.1.2"
 id = "BASELINE-SYNC"
 profile = "PROFILE-SYNC"
 requirements = "assurance/requirements.toml"
@@ -14,7 +14,7 @@ path = "."
 revision = "clean-head"
 
 [change]
-summary = "Initial strict synchronization assurance frontier."
+summary = "初始严格同步 assurance frontier。"
 parent = "initial"
 requirements = []
 implementations = []

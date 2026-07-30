@@ -1,61 +1,56 @@
-# Trust model
+# 信任模型
 
-## What FAF establishes
+## FAF 建立什么
 
-FAF validates candidate Git identity, active governed scope, typed claim/evidence closure, exact theorem
-anchors, module import discipline, adapter-policy binding, receipt coverage, and immediate bundle
-continuity. It rejects candidate-selected commands and capability declarations.
+FAF 验证 candidate Git identity、active governed scope、typed claim/evidence closure、确切
+theorem anchor、module import 纪律、adapter-policy binding、receipt coverage 和直接 bundle
+连续性。它拒绝由 candidate 选择的命令和 capability declaration。
 
-FAF does not decide natural-language adequacy, premise reasonableness, C/model fidelity, tool
-correctness, organizational permission, or artifact authorship. In 7.1 it makes no positive C-semantics
-claim.
+FAF 不判断自然语言是否充分、premise 是否合理、C/model 是否忠实、工具是否正确、组织许可
+是否有效或 artifact 由谁产生。7.1 不作任何正面的 C-semantics claim。
 
-Assurance theories are declarative inputs: embedded ML/setup/translation commands and oracle declarations
-are rejected. Executable extensions must be reviewed as part of the accepted toolchain or adapter.
+Assurance theory 是声明式输入：嵌入式 ML/setup/translation command 和 oracle declaration
+会被拒绝。可执行扩展必须作为接受的 toolchain 或 adapter 的一部分接受审查。
 
 ## Trusted computing base
 
-The trusted core is the installed `faf7` code package named by release and SHA-256. Git object access,
-the accepted Isabelle distribution, Isabelle/Pure kernel and theorem-dependency interfaces, and the
-externally reviewed runtime are also in the operational TCB. A malicious host OS, root user, kernel, or
-accepted tool is outside this threat model.
+Trusted core 是由 release 和 SHA-256 标识的已安装 `faf7` code package。Git object access、
+接受的 Isabelle distribution、Isabelle/Pure kernel 及 theorem-dependency interface，以及
+外部审查的 runtime，也属于 operational TCB。恶意 host OS、root user、kernel 或已接受工具
+不在此 threat model 内。
 
-`measure-isabelle` measures an Isabelle tree and version. It does not approve them or the runtime. The
-resulting policy must be supplied and accepted outside the proof repository. Loading the policy checks
-the toolchain version and, on the release path, its tree; execution remeasures the toolchain before
-issuing a receipt. The runtime ID identifies the separately reviewed host, system libraries, resource
-policy, and any container or virtual-machine boundary.
+`measure-isabelle` 测量 Isabelle tree 和 version；它不批准 toolchain 或 runtime。生成的
+policy 必须在 proof repository 外提供并接受。加载 policy 时会检查 toolchain version，并在
+release 路径检查其 tree；执行在签发 receipt 前再次测量 toolchain。runtime ID 标识另行审查
+的 host、system library、resource policy，以及任何 container 或 virtual-machine boundary。
 
-## Execution boundary
+## 执行边界
 
-FAF materializes exact repository trees and invokes a fixed adapter command directly, without a shell.
-It supplies a fresh HOME/cache, fixed locale and timezone, typed adapter arguments, explicit
-address-space/CPU/file limits, bounded output capture, and process-group timeout cleanup. It rechecks
-the materialized repository trees, used local theory hashes, and accepted Isabelle tree before issuing
-a receipt.
+FAF 物化确切的 repository tree，并在不经过 shell 的情况下直接调用固定 adapter command。
+它提供全新的 HOME/cache、固定 locale 和 timezone、typed adapter argument、显式的
+address-space/CPU/file limit、受限的输出捕获和 process-group timeout 清理。签发 receipt
+前，它会复核物化 repository tree、实际使用的本地 theory hash 和接受的 Isabelle tree。
 
-The process runner does not isolate the ambient filesystem or network. A deployment that requires
-those properties must provide them in the externally reviewed runtime, for example with an OCI
-container, VM, service sandbox, or host policy that does not depend on unprivileged user namespaces.
-The runtime ID is the acceptance binding for those properties.
+Process runner 不隔离 ambient filesystem 或 network。需要这些属性的部署必须在外部审查的
+runtime 中提供它们，例如使用 OCI container、VM、service sandbox，或不依赖 unprivileged
+user namespace 的 host policy。runtime ID 是这些属性的 acceptance binding。
 
-The process address-space, CPU, file-size, and descriptor limits are derived from the job envelope.
-Because JVM and Poly/ML reserve more virtual space than resident memory, hard resident-memory accounting
-remains part of the externally reviewed runtime (for example, a cgroup).
+进程的 address-space、CPU、file-size 和 descriptor limit 由 job envelope 派生。由于 JVM
+和 Poly/ML 预留的虚拟空间显著大于 resident memory，硬 resident-memory accounting 仍属于
+外部审查的 runtime，例如 cgroup。
 
-System libraries, `/etc`, fontconfig, the Linux kernel, filesystem and network policy, and
-resource-accounting behavior belong to the external runtime identity; they are not falsely included in
-the Isabelle-tree digest. OCI, Nix, VM, or remote-attestation execution can replace that runtime
-without changing the source domain model.
+System library、`/etc`、fontconfig、Linux kernel、filesystem/network policy 和
+resource-accounting behavior 属于 external runtime identity；它们不会被错误地算入
+Isabelle-tree digest。OCI、Nix、VM 或 remote-attestation execution 可以替换这个 runtime，
+无需改变 source domain model。
 
-## Evidence and acceptance
+## Evidence 与 acceptance
 
-The trusted child-session audit over kernel theorem metadata is the Isabelle evidence check. Lexical
-theory parsing is only preflight. A valid receipt covers every contract anchor and the required local
-import closure, contains no accepted oracle dependency, and is bound to the contract, accepted tool
-and runtime policy, sources, and artifact hashes.
+对 kernel theorem metadata 执行的受信任 child-session audit，是 Isabelle evidence check。
+词法 theory parsing 只是 preflight。有效 receipt 覆盖每个 contract anchor 和所需 local
+import closure，不含被接受的 oracle dependency，并绑定 contract、接受的 tool/runtime
+policy、source 和 artifact hash。
 
-Canonical hashes detect mutation and link objects; they are not signatures and do not prove who ran the
-tool. External acceptance must authenticate the producer or storage channel and retain the bundle chain.
-The core verifies the immediate parent supplied to it; an external ledger supplies complete historical
-availability and policy approval.
+Canonical hash 用于检测变更并连接对象；它不是签名，也不能证明工具由谁运行。外部 acceptance
+必须认证 producer 或 storage channel，并保存 bundle chain。core 验证提供给它的直接 parent；
+external ledger 负责完整历史的可用性和 policy approval。
