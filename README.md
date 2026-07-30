@@ -4,11 +4,14 @@ FAF 7 binds approved intent, committed source, kernel evidence, and an immutable
 a deliberately small orchestration framework: no legacy schema, arbitrary shell evidence, generic
 assurance graph, model-fidelity registry, or hidden compatibility layer.
 
-Version `7.1.0` removes the Bubblewrap dependency and executes the fixed Isabelle adapter directly
+The 7.1 line removes the Bubblewrap dependency and executes the fixed Isabelle adapter directly
 under an externally accepted runtime identity. FAF still constructs the process environment, applies
 resource limits, rechecks materialized repositories and the toolchain, and audits theorem anchors;
 filesystem, network, and hard resource isolation now belong explicitly to that external runtime
 boundary. This trust-policy and receipt change starts a new initial frontier from FAF 7.0.
+
+Version `7.1.1` makes the declared job timeout the actual process wall-clock limit, rejects invalid
+empty trust-policy identities, and refuses to overwrite an existing measured policy.
 
 ## Read first
 

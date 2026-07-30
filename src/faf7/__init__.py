@@ -2,5 +2,5 @@
 
 from __future__ import annotations
 
-VERSION = "7.1.0"
+VERSION = "7.1.1"
 SCHEMA_VERSION = 1

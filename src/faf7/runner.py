@@ -99,7 +99,7 @@ class ProcessRunner:
                 start_new_session=True,
                 env=self._environment(extra_env or {}),
             )
-        except OSError as exc:
+        except (OSError, subprocess.SubprocessError) as exc:
             raise AssuranceError(f"cannot start adapter process: {exc}") from exc
         limit = 8 * 1024 * 1024
 
@@ -132,7 +132,7 @@ class ProcessRunner:
         stdout_thread.start()
         stderr_thread.start()
         try:
-            returncode = process.wait(timeout=timeout_seconds + 10)
+            returncode = process.wait(timeout=timeout_seconds)
             status = "completed" if returncode == 0 else "error"
         except subprocess.TimeoutExpired:
             status = "timeout"

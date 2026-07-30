@@ -211,6 +211,9 @@ def _toml_string(value: str) -> str:
 
 
 def command_measure(args: argparse.Namespace) -> int:
+    if args.output.exists():
+        print(f"error: trust policy output already exists: {args.output}", file=sys.stderr)
+        return 1
     try:
         policy = measure_isabelle(args.root, args.id, args.runtime_id)
     except AssuranceError as exc:

@@ -47,20 +47,24 @@ def load_trust_policy(path: Path, problems: Problems, verify_tree: bool = True) 
     if not executable.is_file():
         problems.error(f"trust-policy Isabelle executable does not exist: {executable}")
     if executable.is_file():
-        process = subprocess.run(
-            [str(executable), "version"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"},
-        )
-        version = process.stdout.strip()
-        if process.returncode != 0 or version != doc.get("toolchain_version"):
-            problems.error("Isabelle version does not match trust policy")
+        try:
+            process = subprocess.run(
+                [str(executable), "version"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"},
+            )
+        except OSError as exc:
+            problems.error(f"cannot run trust-policy Isabelle: {exc}")
+        else:
+            version = process.stdout.strip()
+            if process.returncode != 0 or version != doc.get("toolchain_version"):
+                problems.error("Isabelle version does not match trust policy")
     if verify_tree and root.is_dir() and isinstance(digest, str) and SHA256.fullmatch(digest):
         try:
             actual = tree_sha256(root)
@@ -91,21 +95,28 @@ def load_trust_policy(path: Path, problems: Problems, verify_tree: bool = True) 
 
 
 def measure_isabelle(root: Path, ident: str, runtime_id: str) -> dict[str, Any]:
+    if not ident.strip():
+        raise AssuranceError("trust policy id must be non-empty")
+    if not runtime_id.strip():
+        raise AssuranceError("runtime id must be non-empty")
     root = root.resolve()
     executable = root / "bin" / "isabelle"
     if not executable.is_file():
         raise AssuranceError(f"not an Isabelle distribution: {root}")
-    process = subprocess.run(
-        [str(executable), "version"],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-        env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"},
-    )
+    try:
+        process = subprocess.run(
+            [str(executable), "version"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"},
+        )
+    except OSError as exc:
+        raise AssuranceError(f"cannot run Isabelle: {exc}") from exc
     if process.returncode != 0:
         raise AssuranceError(f"cannot run Isabelle: {process.stderr.strip()}")
     try:

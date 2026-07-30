@@ -1,4 +1,4 @@
-"""Load and validate the small 7.0 project domain model."""
+"""Load and validate the deliberately small FAF 7 project domain model."""
 
 from __future__ import annotations
 

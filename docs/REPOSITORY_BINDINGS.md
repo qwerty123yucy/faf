@@ -149,4 +149,4 @@ An implementation is justified only when one integration fixture establishes all
    revision is rejected.
 7. Development validation remains explicitly non-evidentiary.
 
-Until this scenario exists, retain the current 7.0.3 repository and session model.
+Until this scenario exists, retain the current FAF 7 repository and session model.
