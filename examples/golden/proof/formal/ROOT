@@ -1,0 +1,5 @@
+session Golden_Tx = HOL +
+  theories
+    Lock_Contract
+    Tx_Contract
+    Tx_Proof

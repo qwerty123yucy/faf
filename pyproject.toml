@@ -3,20 +3,18 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "formal-assurance-framework"
-version = "7.1.2"
-description = "闭合 contract 的形式化保障编排框架"
+name = "faf"
+version = "8.0.0"
+description = "Formal Assurance Framework 8: sealed contracts and bounded-C grounding"
+readme = "README.md"
 requires-python = ">=3.11"
-license = {text = "MIT"}
+license = { text = "MIT" }
 
 [project.scripts]
-faf7 = "faf7.cli:main"
-
-[tool.setuptools]
-package-dir = {"" = "src"}
+faf = "faf.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-faf7 = ["TRUSTED_CORE.sha256"]
+faf = ["resources/*.h"]

@@ -1,0 +1,18 @@
+schema_version = 1
+
+[[modules]]
+id = "lock"
+contracts = ["proof:formal/Lock_Contract.thy"]
+exports = [
+  "Lock_Contract.acquire_establishes_owner",
+  "Lock_Contract.final_release_clears_owner",
+]
+private = []
+dependencies = []
+
+[[modules]]
+id = "tx"
+contracts = ["proof:formal/Tx_Contract.thy"]
+exports = ["Tx_Contract.tx_preserves_clean_release_spec"]
+private = ["proof:formal/Tx_Proof.thy"]
+dependencies = ["lock"]

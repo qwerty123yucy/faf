@@ -1,53 +1,26 @@
 # 宪章
 
-## 权威与自由度
+## 1. 受治理边界与派生工作
 
-获准的原始意图约束所有下层。不得通过悄然加强调用者义务、缩小支持范围、改变 target，或把
-implementation-informed model 当作 implementation 本身来获得证明。
+FAF 8 将需要人工语义把关的接口边界与可由 Agent 自主演进的内部实现分离：
 
-受治理边界是以下内容的派生投影：原始需求源、active profile、active subject 及其
-implementation repository，以及由 `(original, profile, subject, target)` 确定的义务。改变
-这一投影需要外部 decision evidence。decision artifact 是 transition evidence，不是持久的
-governed state。
+- **受治理边界（Governed Boundary）**：包含活动 Profile、意图与系统边界文档（`intents`）、每个模块的公开形式化契约（`contracts` 及其 `exports`）、每个义务的目标规格（Isabelle 契约锚点或 `contract_predicate`；CBMC 的 `harness`、`c_shims`、`sources`、`unwind`、`stubs` 与 `mutations`）。这些内容共同决定 `governed_sha256`。
+- **派生实现（Derived Realization）**：模块内部的 `private` 理论、辅助状态模型、中间引理与证明脚本。只要不修改受治理边界且通过封口与内核门禁，派生层可以任意重写而不改变 `governed_sha256`。
 
-受治理边界与 C implementation 之间的所有内容，都是由 agent 维护的派生工作。项目需求和
-形式化需求、假设、状态模型、接口、引理、locale 和证明结构都可以修正或重构，无需记录其编辑
-历史；但它们必须始终忠实于受治理意图。框架无法机械判断某个 premise 是否合理，也无法机械
-判断某个 model 是否忠实。
+修改实现仓库代码需要真实 Git 提交；`faf release` 会绑定所有相关仓库的干净 Git `commit` 与 `tree` 摘要。若新发布版本相对父 Bundle 修改了 `governed_sha256`，必须显式提供 `governance_note` 说明原因。
 
-修改 implementation 需要外部许可、真实 repository commit，以及绑定 repository 和理由的
-transition record。框架记录权威，但不授予权威。
+## 2. 正交的证据层级与状态
 
-## 结果
+每条验证义务分别声明**证据层级（`tier`）**与**当前状态（`status`）**：
 
-每个 active formal requirement 恰有一个最终 claim：
+- `tier`：
+  - `bounded-c`（由 `cbmc.v1` 产生）：针对绑定实现仓库中的真实 C 源码，在显式声明的编译宏、头文件 Shim、外部桩函数与循环展开界限下完成的位精确安全性、契约一致性与非空洞可达性检查（可选附带故障变异敏感度探针）。
+  - `formal-proof`（由 `isabelle.v1` 产生）：在零新增公理、零 oracle 和模块契约封口约束下，经 Isabelle 内核检查的形式化定理证明。
+- `status`：
+  - `verified`：对应后端建立了所声明层级的正面证据；
+  - `refuted`：对应后端建立了可复现反例或矛盾定理；
+  - `open`：尚未闭环，显式记录 `blocker` 类别与原因，不计入已验证结论。
 
-- `proved`：接受的 evidence 建立了所声明的 formal target；
-- `refuted`：接受的 evidence 建立了矛盾或可重放的 counterexample theorem；
-- `blocked`：以上两种结论都未建立。
+## 3. 缺口管理原则
 
-运行错误和 timeout 不是 refutation。blocked claim 不包含 target evidence，但可以单独列出
-已经证明的 `established` theorem 及其 supporting evidence。未证明的 target 永远不能作为
-下游事实；条件性知识必须保持为带有显式 premises 的 theorem。
-
-## Formal target 与 C target
-
-`formal` target 只表示：对于确切的已提交输入和接受的 tool policy，命名的 Isabelle theorem
-已经过检查。
-
-`c` target 绑定相关 implementation repository commit。FAF 7.1 没有合格的 C
-semantics/refinement adapter，因此 C target 不能是 `proved` 或 `refuted`，只能保持
-`blocked`。implementation-informed Isabelle theorem 仍可记录为 `established` formal fact。
-
-Agent 在建模 C 时，应遵循与属性相关的实际 C 语义，包括数据宽度、溢出、内存与并发行为、
-控制流和环境假设。应在 model 或 theorem 附近解释不显然的抽象或约束。这是审查指导，不是
-机器强制的 C/model 等价 claim。
-
-## Release 闭包
-
-接受的执行从干净的已提交仓库开始，物化确切的 Git tree blob，排除 ignored 和 untracked
-状态，执行每个 active evidence job，并验证完整 contract、receipt 和直接父 transition。
-完整 release 是正确性规则；手工 impact selection 不是。
-
-内容哈希提供 identity 和 mutation detection，不提供 producer authentication。签名、授权
-和 append-only storage 属于外部 acceptance boundary。
+框架允许工程范围与自动化边界上的显式妥协（如固定循环展开上界、将底层内联汇编抽象为受治理的 Shim 头文件、或将外围函数登记为 `stubs`），但所有此类假设必须集中在受治理边界内并由 `faf audit` 单页公开展示。任何局部隐藏假设（未登记的无体外部函数、不可达空洞断言、`axiomatization`、`oracle` 或跨模块私有定义展开）均由工具机械拒绝。

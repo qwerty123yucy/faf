@@ -1,54 +1,42 @@
-# Formal Assurance Framework 7
+# Formal Assurance Framework 8
 
-FAF 7 将获准意图、已提交源码、内核证据和不可变 release frontier 绑定在一起。它刻意保持为
-一个小型编排框架：没有旧 schema、任意 shell evidence、通用 assurance graph、
-model-fidelity registry 或隐藏兼容层。
+FAF 8 用于支持含大量历史特例与跨模块侵入改动的系统软件（如 Hypervisor）在通用/轻量 AI Agent 协作下开展渐进式重构与形式化验证。框架通过做减法保持自身精简（仅 3 张 TOML 表与 2 类验证后端）：
 
-7.1 系列移除了对 Bubblewrap 的依赖，在外部接受的 runtime identity 下直接执行固定的
-Isabelle adapter。FAF 仍构造进程环境、施加资源限制、复核物化仓库和 toolchain，并审计定理
-anchor；文件系统、网络和硬资源隔离现在明确属于外部 runtime 边界。这次 trust-policy 和
-receipt 变更要求从 FAF 7.0 开始新的 initial frontier。
+1. **C 侧内建防侵入、纯 C 契约与契约桩同源**：提供 `src/faf/resources/faf_private.h` 依靠 C 编译器拦截模块外侵入式字段直写；支持无循环纯值头文件 `*_spec.h` 与可复用受控契约桩 `*_stub.h` 直接作为受治理模块契约（`contracts`），消除 C 验证驱动、跨模块桩与上层规格之间的多份转写缝隙。
+2. **无状态重构等价脚手架（`faf equiv`）**：在重构脏代码期间临时对比 Git 基线提交与工作树的新旧 C 实现（自动隔离并重命名旧版外部函数与非静态全局变量，不污染结构体成员），保护未文档化的承重特例不丢失，合入后即丢弃，不在持久清单中累积历史版本债务。
+3. **统一 `cbmc.v1` 覆盖叶子实现、跨模块组合与有限协议归纳 + 按需证明器兜底**：
+   - 叶子/跨模块实现（`sources` 非空）：直接在真实 C 源码上验证对 `*_spec.h` 的前向模拟、防覆盖符号检查、全文件非桩断言可达性（`--cover assertion`）与故障变异检出，并支持上层 C 模块直接包含下层 `*_stub.h`；
+   - 协议单步归纳（`sources = []`）：组合多个已封口的 `*_spec.h` 执行无循环单步归纳不变量验证，任意交错步数成立；
+   - 无界归纳（`isabelle.v1`）：仅在确需任意长度链表/树归纳或弱内存推理时按需启用。
+4. **诚实区分声明目标与实测凭证**：`faf audit` 明确区分 `UNATTESTED`（仅工作树静态检查）、`ATTESTED`（已通过 `--bundle` 核验真实工具链执行 receipt 且输入未过期）与 `STALE`，并显式披露 `contract_stubs`、`adhoc_stubs`、`shims`、`__CPROVER_assume` 与被关闭的检查项（`disable_checks`）。
 
-`7.1.1` 使声明的 job timeout 成为实际进程 wall-clock limit，拒绝空的 trust-policy identity，
-并拒绝覆盖已有的测量策略。`7.1.2` 将面向人的框架指导统一为中文；命令、schema 标识、
-adapter 和 evidence 语义保持不变。
+## 文档索引
 
-## 首先阅读
+1. `AGENTS.md` — 面向通用/轻量 Agent 的四步标准操作卡与红线。
+2. `docs/CONSTITUTION.md` — 受治理边界、证据层级与变更规则。
+3. `docs/ARCHITECTURE.md` — C/Isabelle 双模契约封口、`faf equiv` 与验证管线。
+4. `docs/TRUST.md` — 信任边界、可信计算基与外部运行环境要求。
+5. `docs/SCHEMA.md` — `project.toml`、`modules.toml`、`obligations.toml` 字段说明。
+6. `docs/WORKFLOW.md` — 脏代码渐进收口、重构等价检验与人工审查分工。
 
-1. `docs/CONSTITUTION.md` — 权威、自由度、结果和 target 含义。
-2. `docs/WORKFLOW.md` — agent 工作流和不由机器强制的建模指南。
-3. `docs/TRUST.md` — 精确保证和 trusted computing base。
-4. `docs/ARCHITECTURE.md` — 封闭的执行与验证路径。
-5. `docs/SCHEMA.md` — manifest 字段。
-6. `docs/DEVELOPMENT.md` — 非证据 working-tree 验证的克制设计。
-7. `docs/REPOSITORY_BINDINGS.md` — 可插拔源码绑定和证明复用的延后提案。
-
-`examples/golden` 是源码 fixture；使用前应复制到一个新的 Git 仓库。
-
-## 命令
+## 常用命令
 
 ```bash
-python3 tools/assurance.py check --project-root PROJECT
-python3 tools/assurance.py develop --project-root PROJECT \
-  --trust /outside/project/isabelle.toml --logs /outside/project/development-logs
-python3 tools/assurance.py measure-isabelle \
-  --root /path/to/Isabelle --id local-isabelle \
-  --runtime-id reviewed-host-runtime --output /outside/project/isabelle.toml
-python3 tools/assurance.py execute --project-root PROJECT \
-  --trust /outside/project/isabelle.toml \
-  --artifacts /outside/project/artifacts --bundle /outside/project/release.json
-python3 tools/assurance.py verify \
-  --bundle /outside/project/release.json --artifacts /outside/project/artifacts
+# 1. 静态检查清单、C/Isabelle 契约封口与断言规范
+python3 tools/faf.py check --project-root PROJECT --repo impl=/path/to/impl
+
+# 2. 重构脏代码期间执行新旧版本差分等价检验（无状态，不改清单）
+python3 tools/faf.py equiv --project-root PROJECT --repo impl=/path/to/impl \
+  --from-obligation OBL-ID --base HEAD --harness scratch/equiv.c --entry check_equiv
+
+# 3. 开发态运行验证（支持叶子 C 模拟与纯契约单步归纳）
+python3 tools/faf.py run --project-root PROJECT --repo impl=/path/to/impl --adapter cbmc.v1
+
+# 4. 输出单页透明审计报告（传入 --bundle 可核验 ATTESTED 状态）
+python3 tools/faf.py audit --project-root PROJECT --repo impl=/path/to/impl [--bundle /outside/release.json]
+
+# 5. 生成与离线复核不可变发布 Bundle
+python3 tools/faf.py release --project-root PROJECT --repo impl=/path/to/impl \
+  --trust /outside/cbmc.toml --artifacts /outside/artifacts --bundle /outside/release.json
+python3 tools/faf.py verify --bundle /outside/release.json --artifacts /outside/artifacts
 ```
-
-Trust policy、contract、receipt、log 和 bundle 均应保存在 proof source repository 之外。
-
-## Release 能力
-
-`isabelle.v1` 在接受的 runtime policy 下启用完整证明进行构建。一个受信任的生成子 session
-会在排除 candidate ML 后读取内核定理元数据。release test 覆盖有效定理、已经建立形式化定理
-但仍 blocked 的 C claim，以及拒绝隐藏在定理依赖后的 oracle。
-
-FAF 7.1 没有 C semantics/refinement adapter。对于 C-target 工作，它会绑定 implementation
-commit，但不声称 Isabelle model 等同于 C program。这样的 claim 保持 `blocked`；忠实的 C
-建模和就近解释属于审查义务，不能由一个不可强制的 registry checkbox 代替。

@@ -1,63 +1,31 @@
 # 架构
 
-FAF 7 使用五类 source manifest：baseline、requirements、modules、claims 和 typed jobs。
-生成的 contract、receipt、log 和 bundle 保存在 proof repository 之外。框架没有 legacy
-reader、generic entity graph、user-defined executor、model registry 或 workflow state machine。
+## 1. 三层职责切分（保持内核精简）
 
-命令路径刻意保持线性：
+1. **代码侧防线（0 框架负担）**：使用 `src/faf/resources/faf_private.h` 的 `FAF_PRIV` 宏在普通 C 编译期阻断跨模块字段野写；使用纯值 C 头文件 `*_spec.h` 统一承载模块契约，避免跨语言二次转写。
+2. **演进期无状态等价检查（`faf equiv`）**：从指定 Git 基线提取旧版 `.c`，通过 `cbmc --show-symbol-table` 自动识别并重命名旧版外部符号，在同一 CBMC 进程内对比新旧函数返回值、状态与外部调用轨迹，并运行 `--cover assertion` 防止空真等价。结果不写入持久清单。
+3. **持久验证内核（`project.toml` / `modules.toml` / `obligations.toml`）**：仅记录当前系统的契约封口关系与验证证据，不保存历史演化链条。
 
-1. 从 bootstrap baseline 捕获干净 repository 的 commit 和 tree；
-2. 物化确切 Git blob，不应用 archive attribute，也不引入 ambient file；
-3. 只从这个 immutable candidate 解析并验证项目；
-4. 将 active semantic closure 冻结为 canonical contract；
-5. 独立重建并验证 serialized contract；
-6. 在外部接受的 runtime 下执行 built-in adapter；
-7. 验证 typed receipt 和直接 release transition；
-8. 输出 immutable bundle，交由外部 acceptance。
+## 2. 模块与契约封口（支持纯 C `.h` 与 Isabelle `.thy`）
 
-独立的 `develop` 命令读取当前 working tree，复用 source check、proof build 和 theorem-anchor
-audit，但不进入 release 路径。它不输出 contract、receipt、bundle 或 accepted outcome；可选
-log 也不是 evidence。
+- `contracts` 支持两类受治理契约文件：
+  1. **纯 C 契约与契约桩头（`*_spec.h` / `*_stub.h`）**：静态禁止包含 `__CPROVER_assume`、`while`、`for`、`goto`，且禁止 `#include` 任何模块的 `private` 头文件或未声明依赖模块的头文件。`*_stub.h` 基于同模块 `*_spec.h` 实现 C 函数桩，供上层 C 模块验证直接复用，从而将模块契约语义向上传递。
+  2. **Isabelle 契约理论（`*.thy`）**：静态禁止包含 `sorry`/`axiomatization`/`ML`，只允许导入 `Main`/`HOL` 及已声明依赖模块的 `contracts` 理论；消费方禁止展开依赖模块未导出的 `*_def` / `*.simps`。
+- **本地头文件全归属闭包**：`proof:` 仓库内除 `proof:c_shims/` 硬件内联汇编垫片外，所有 `.h` 必须显式登记在 `modules.toml` 的 `contracts` 或 `private` 中；`cbmc.v1` 还会通过 `gcc -M` 对传递包含的全部头文件复核模块依赖与私有隔离。
 
-Source loader 提供 authoring diagnostic。Pure contract validator 不信任它的结论，而是从
-serialized object 重建 active requirement lineage、governed projection、module、claim、job、
-anchor 和 trust-policy hash 并再次验证。这是有意保留的 semantic duplication；其他层保持
-procedural。
+## 3. 验证后端执行管线
 
-Isabelle adapter 在 proofs enabled 的情况下构建，并保存临时 session heap。它优先依据执行
-进程的 CPU affinity 选择 build thread 数量，无法取得时才回退到 host CPU count。实际调用
-作为不透明 execution evidence 保留在由 receipt 绑定的 build log 中，不向 receipt schema
-加入 tool-parameter 语义。build 的累计 CPU safety envelope 随并行度扩展，而 job timeout
-仍是 wall-clock deadline。
+### `cbmc.v1`
+1. **静态断言检查与预处理闭包**：扫描 Harness 全部非桩函数，拦截 `assert(fn())` 内嵌调用写法（避免 glibc `assert` 宏拆分基本块干扰可达性检查）；收集 `gcc -M` 头文件闭包，区分受控契约头（`contract_headers`）与硬件垫片（`shim_headers`），禁止实现源码与契约头出现 `__CPROVER_assume`。
+2. **双工作模式与桩溯源审计**：
+   - **叶子/跨模块实现模式（`sources` 非空）**：校验入口真实调用了被测 `.c` 函数、拦截 Harness 重定义被测外部函数或全局变量（防 CBMC 同名符号静默覆盖）、要求所有外部桩函数在 `stubs` 登记，并根据符号定义位置自动归类为受控契约桩（`contract_stubs`）或局部手写桩（`adhoc_stubs`）；可选运行 `mutations` 故障变异必败门禁。
+   - **纯规格单步归纳模式（`sources = []`）**：直接针对一个或多个 `*_spec.h` 验证状态机单步归纳不变量（`assume(inv(s)) => assert(inv(step(s, ev)))`），无循环单步函数在全状态空间内精确成立。
+3. **可审计检查开关**：默认开启 `bounds`、`pointer`、`signed-overflow`、`unsigned-overflow`、`div-by-zero` 全部五项检查；若因合法无符号回绕配置了 `disable_checks`，会同步计入 `governed_sha256` 并在 `faf audit` 中显式列出。
+4. **全文件非空真可达性检查**：运行 `cbmc --cover assertion --json-ui`，强制 Harness 内所有非桩函数的每条 `assert(...)` 均可达（消除辅助函数死分支假阳性与过严 `__CPROVER_assume`）。
 
-Trusted core 只启动固定 adapter argv，并提供全新的 HOME/cache、构造的 environment、
-process-group timeout handling，以及 address-space、CPU、file-size 和 descriptor limit。
-它不创建 user、mount 或 network namespace。filesystem、network 和硬 resident-memory
-isolation 是接受的 external runtime identity 的属性，不是 process runner 声称的属性。
+### `isabelle.v1`
+按需用于无界列表/树归纳或硬件弱内存模型：在 `quick_and_dirty=false`、`skip_proofs=false` 下完成会话构建，随后通过内核 ML 审计校验零 oracle、零局部非定义公理、`contract_predicate` $\alpha$-等价与 `Proofterm` 跨模块封口。
 
-Trusted core 随后生成固定 child session，只 import contract 中的 anchor theory。其 ML audit
-取得命名的 kernel theorem，并使用 Isabelle 的 `Thm_Deps` interface 检查 proof body 保留的
-transitive dependency 和 oracle metadata。Candidate theory 无法替换该 audit，因为 embedded
-ML、setup hook、translation 和 oracle declaration 在执行前即被拒绝。receipt 绑定实际
-theorem、proposition、derivation identity、dependency name、oracle status 和 local source
-closure。缺失 anchor、存在 oracle、出现未声明 local theory 或 theory hash 变化都会使 job
-失败。Isabelle heap、database 和 audit input 是临时工作状态；成功 audit 后会删除，只保留
-receipt 列出的 output。
+## 4. 审计凭证状态区分
 
-Candidate assurance theory 不得嵌入 Isabelle/ML、setup hook、custom method implementation、
-syntax-translation code 或 oracle。这样，可执行扩展会留在经审查的 toolchain 中，而不会把
-proof-source code 当作 kernel TCB 的一部分。kernel-metadata audit 仍是第二道防线。
-
-Module 拥有 theory，而不拥有人员或通用 entity。直接跨 module import 需要显式、无环的
-dependency，并且被 import 的 provider theory 必须是 public。Isabelle 的 transitive import
-不会被隐藏，因此 public theory 应是小型 semantic contract；这一约定是 guidance，不是第二
-套 module system。
-
-已安装的 `faf7` Python package 是带版本的 trusted core。运行时会检查其 code manifest，并
-将 digest 记录到新 contract。包含文档、example 和 test 的完整 source release 使用独立的
-distribution manifest。历史 bundle 应使用其中记录的 FAF release 验证。只有 schema 仍被
-接受时，新 release 才能验证直接 parent；不兼容 schema 应开启新的 initial frontier，而
-不是增加 legacy reader。
-
-FAF 7.1 刻意不提供 C adapter。C claim 可以绑定 implementation commit，并保留已经证明的
-formal fact，但不能凭手写 model 或不可验证的 fidelity declaration 被提升。
+`faf audit` 严格区分声明目标（`goal`）与实际证据状态：未传入已验证的 `--bundle` 时一律标记为 `UNATTESTED`；传入 `--bundle` 后逐项比对 receipt 覆盖的输入文件哈希，匹配标为 `ATTESTED`，文件改动后自动降级为 `STALE`。

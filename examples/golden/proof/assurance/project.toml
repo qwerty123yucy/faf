@@ -1,0 +1,15 @@
+schema_version = 1
+id = "GOLDEN-LOCK-TX"
+
+[profile]
+id = "PROFILE-ARM64"
+arch = "arm64"
+source = "proof:requirements/PROFILE.md"
+
+[[repositories]]
+id = "proof"
+role = "proof"
+
+[[repositories]]
+id = "impl"
+role = "implementation"
