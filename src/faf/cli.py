@@ -1,4 +1,4 @@
-"""Command-line interface for FAF 8."""
+"""Command-line interface for FAF."""
 
 from __future__ import annotations
 
@@ -74,7 +74,6 @@ def _prepare_working_project(
     args: argparse.Namespace,
     *,
     require_clean: bool,
-    check_mutation_snippets: bool = True,
 ) -> tuple[AssuranceProject | None, dict[str, Any], Problems]:
     problems = Problems()
     project_root = args.project_root.resolve()
@@ -88,9 +87,7 @@ def _prepare_working_project(
     if not problems.ok:
         return None, states, problems
     roots = {rid: st.root for rid, st in states.items()}
-    project = AssuranceProject(
-        project_root, roots, check_mutation_snippets=check_mutation_snippets
-    )
+    project = AssuranceProject(project_root, roots)
     problems.extend(project.problems)
     return project, states, problems
 
@@ -188,8 +185,9 @@ def command_run(args: argparse.Namespace) -> int:
     modules_model = project.modules_runtime_model()
 
     results_summary: list[dict[str, Any]] = []
-    with tempfile.TemporaryDirectory(prefix="faf8-run-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="faf-run-") as tmp:
         work_base = Path(tmp)
+        shared_isa_home = work_base / "_isabelle_home"
         for obl in candidates:
             adapter = str(obl.adapter)
             if adapter not in policies:
@@ -218,6 +216,7 @@ def command_run(args: argparse.Namespace) -> int:
                         policies[adapter],
                         roots,
                         obl_work,
+                        shared_home_dir=shared_isa_home,
                         timeout_seconds=args.timeout or 1800,
                         memory_mb=args.memory_mb,
                         threads=args.threads,
@@ -273,12 +272,12 @@ def command_run(args: argparse.Namespace) -> int:
             exec_info = item["execution"]
             if item["adapter"] == "cbmc.v1":
                 ev = item["evidence"]
-                mut_cnt = len(ev.get("mutations", []))
+                wit_cnt = len(ev.get("witnesses_satisfied", []))
                 mode_tag = ev.get("mode", "impl-c")
                 print(
                     f"{item['obligation']} [{mode_tag}:{item['status']}]: ok "
                     f"(verify {exec_info['verify_duration_ms']} ms, cover {exec_info['cover_duration_ms']} ms, "
-                    f"mutations {mut_cnt} killed in {exec_info['mutation_duration_ms']} ms)"
+                    f"witnesses {wit_cnt} satisfied)"
                 )
             else:
                 print(
@@ -289,15 +288,11 @@ def command_run(args: argparse.Namespace) -> int:
 
 
 def command_equiv(args: argparse.Namespace) -> int:
-    project, states, problems = _prepare_working_project(
-        args, require_clean=False, check_mutation_snippets=False
-    )
+    project, states, problems = _prepare_working_project(args, require_clean=False)
     if project is None or not problems.ok:
         return _emit_problems(problems, as_json=args.json)
 
-    policies = (
-        _load_policies(args.trust, problems) if args.trust else auto_dev_policies()
-    )
+    policies = _load_policies(args.trust, problems) if args.trust else auto_dev_policies()
     if "cbmc.v1" not in policies:
         problems.error("CBMC toolchain is required for 'faf equiv'")
         return _emit_problems(problems, as_json=args.json)
@@ -338,7 +333,7 @@ def command_equiv(args: argparse.Namespace) -> int:
     assert project.profile is not None
     cbmc_exe = Path(policies["cbmc.v1"]["cbmc_path"]).resolve()
 
-    with tempfile.TemporaryDirectory(prefix="faf8-equiv-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="faf-equiv-") as tmp:
         try:
             res = run_c_equivalence(
                 repo_roots=roots,
@@ -354,6 +349,7 @@ def command_equiv(args: argparse.Namespace) -> int:
                 disable_checks=disable_checks,
                 prefix=args.prefix,
                 work_dir=Path(tmp),
+                pure_inlines=project._pure_contract_inlines,
                 timeout_seconds=args.timeout or 300,
                 memory_mb=args.memory_mb,
             )
@@ -399,7 +395,7 @@ def command_release(args: argparse.Namespace) -> int:
         problems.error(f"bundle output already exists: {args.bundle}")
         return _emit_problems(problems)
 
-    with tempfile.TemporaryDirectory(prefix="faf8-candidate-") as tmp_dir:
+    with tempfile.TemporaryDirectory(prefix="faf-candidate-") as tmp_dir:
         snap_base = Path(tmp_dir) / "repos"
         try:
             snap_roots = materialize_needed_repositories(states, set(states), snap_base)
@@ -425,7 +421,9 @@ def command_release(args: argparse.Namespace) -> int:
             return _emit_problems(problems)
         artifacts_base.mkdir(parents=True, exist_ok=True)
 
-        with tempfile.TemporaryDirectory(prefix=f".{contract_sha}.", dir=artifacts_base) as staging_str:
+        with tempfile.TemporaryDirectory(
+            prefix=f".{contract_sha}.", dir=artifacts_base
+        ) as staging_str:
             staging = Path(staging_str)
             write_canonical_json(staging / "contract.json", contract_env)
             receipt_envs: list[dict[str, Any]] = []
@@ -459,6 +457,7 @@ def command_release(args: argparse.Namespace) -> int:
                             policies[adapter],
                             snap_roots,
                             obl_stage,
+                            shared_home_dir=staging / "work" / "_isabelle_home",
                             timeout_seconds=args.timeout or 1800,
                             memory_mb=args.memory_mb,
                             threads=args.threads,
@@ -587,22 +586,38 @@ def build_parser() -> argparse.ArgumentParser:
     root.add_argument("--version", action="version", version=VERSION)
     subs = root.add_subparsers(dest="command", required=True)
 
-    p_check = subs.add_parser("check", help="validate manifests, module sealing, and governed boundary")
+    p_check = subs.add_parser(
+        "check", help="validate manifests, module sealing, and governed boundary"
+    )
     _add_workspace_args(p_check)
     p_check.add_argument("--json", action="store_true")
     p_check.set_defaults(func=command_check)
 
-    p_audit = subs.add_parser("audit", help="emit single-page transparency audit and attestation status")
+    p_audit = subs.add_parser(
+        "audit", help="emit single-page transparency audit and attestation status"
+    )
     _add_workspace_args(p_audit)
-    p_audit.add_argument("--bundle", type=Path, help="verify release bundle receipts to mark obligations ATTESTED")
-    p_audit.add_argument("--against", type=Path, help="compare governed boundary against a previous release bundle")
+    p_audit.add_argument(
+        "--bundle",
+        type=Path,
+        help="verify release bundle receipts to mark obligations ATTESTED",
+    )
+    p_audit.add_argument(
+        "--against",
+        type=Path,
+        help="compare governed boundary against a previous release bundle",
+    )
     p_audit.add_argument("--json", action="store_true")
     p_audit.set_defaults(func=command_audit)
 
-    p_run = subs.add_parser("run", help="run working-tree verification (non-evidence development loop)")
+    p_run = subs.add_parser(
+        "run", help="run working-tree verification (non-evidence development loop)"
+    )
     _add_workspace_args(p_run)
     p_run.add_argument("--obligation", help="run a single obligation ID")
-    p_run.add_argument("--adapter", choices=["cbmc.v1", "isabelle.v1"], help="filter by adapter")
+    p_run.add_argument(
+        "--adapter", choices=["cbmc.v1", "isabelle.v1"], help="filter by adapter"
+    )
     p_run.add_argument("--trust", type=Path, action="append", default=[])
     p_run.add_argument("--isabelle-root", type=Path)
     p_run.add_argument("--timeout", type=int)
@@ -617,13 +632,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="stateless differential C equivalence check (base rev vs worktree) for refactoring",
     )
     _add_workspace_args(p_eq)
-    p_eq.add_argument("--base", default="HEAD", help="Git revision for baseline C unit (default: HEAD)")
-    p_eq.add_argument("--from-obligation", help="inherit source/includes/defines/unwind from an obligation ID")
+    p_eq.add_argument(
+        "--base", default="HEAD", help="Git revision for baseline C unit (default: HEAD)"
+    )
+    p_eq.add_argument(
+        "--from-obligation",
+        help="inherit source/includes/defines/unwind from an obligation ID",
+    )
     p_eq.add_argument("--source", help="target implementation file 'repo:path.c'")
     p_eq.add_argument("--harness", type=Path, required=True, help="equivalence C harness path")
     p_eq.add_argument("--entry", required=True, help="harness entry function name")
     p_eq.add_argument("--include", action="append", default=[], help="include dir 'repo:dir'")
-    p_eq.add_argument("--define", action="append", default=[], help="preprocessor macro KEY or KEY=VAL")
+    p_eq.add_argument(
+        "--define", action="append", default=[], help="preprocessor macro KEY or KEY=VAL"
+    )
     p_eq.add_argument("--unwind", type=int, help="loop unwind bound (default: 4 or inherited)")
     p_eq.add_argument(
         "--disable-check",
@@ -632,14 +654,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="disable specific CBMC check",
     )
-    p_eq.add_argument("--prefix", default="faf_old_", help="prefix added to baseline global symbols")
+    p_eq.add_argument(
+        "--prefix", default="faf_old_", help="prefix added to baseline global symbols"
+    )
     p_eq.add_argument("--trust", type=Path, action="append", default=[])
     p_eq.add_argument("--timeout", type=int)
     p_eq.add_argument("--memory-mb", type=int)
     p_eq.add_argument("--json", action="store_true")
     p_eq.set_defaults(func=command_equiv)
 
-    p_rel = subs.add_parser("release", help="verify clean Git commits and emit immutable release bundle")
+    p_rel = subs.add_parser(
+        "release", help="verify clean Git commits and emit immutable release bundle"
+    )
     _add_workspace_args(p_rel)
     p_rel.add_argument("--trust", type=Path, action="append", required=True)
     p_rel.add_argument("--artifacts", type=Path, required=True)
@@ -658,7 +684,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--json", action="store_true")
     p_ver.set_defaults(func=command_verify)
 
-    p_mc = subs.add_parser("measure-cbmc", help="measure CBMC + C compiler for external trust policy")
+    p_mc = subs.add_parser(
+        "measure-cbmc", help="measure CBMC + C compiler for external trust policy"
+    )
     p_mc.add_argument("--id", required=True)
     p_mc.add_argument("--runtime-id", required=True)
     p_mc.add_argument("--cbmc", type=Path)
@@ -666,7 +694,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_mc.add_argument("--output", type=Path, required=True)
     p_mc.set_defaults(func=command_measure_cbmc)
 
-    p_mi = subs.add_parser("measure-isabelle", help="measure Isabelle distribution for external trust policy")
+    p_mi = subs.add_parser(
+        "measure-isabelle",
+        help="measure Isabelle2025-2 distribution for external trust policy",
+    )
     p_mi.add_argument("--root", type=Path, required=True)
     p_mi.add_argument("--id", required=True)
     p_mi.add_argument("--runtime-id", required=True)

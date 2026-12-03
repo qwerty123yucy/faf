@@ -1,4 +1,4 @@
-"""Lexical analysis and sealing preflight for Isabelle theories and ROOT files."""
+"""Lexical analysis and sealing preflight for Isabelle2025-2 theories and ROOT files."""
 
 from __future__ import annotations
 
@@ -150,7 +150,6 @@ def scan_isabelle_outer(source: str) -> tuple[str, str, list[str]]:
             i += 1
             continue
 
-        # Normal outer-syntax state
         if source.startswith("(*", i):
             comment_depth = 1
             no_comments.append("  ")
@@ -158,7 +157,6 @@ def scan_isabelle_outer(source: str) -> tuple[str, str, list[str]]:
             i += 2
             continue
         if source.startswith(r"\<comment>", i):
-            # Isabelle \<comment> \<open>...\<close>: skip marker, next cartouche is hidden in commands_only
             step = len(r"\<comment>")
             no_comments.append(" " * step)
             commands_only.append(" " * step)
@@ -240,12 +238,18 @@ def parse_theory_file(path: Path, ref: str, problems: Problems) -> TheoryInfo | 
     )
 
 
-def is_base_isabelle_import(imported: str) -> bool:
+def is_base_isabelle_import(
+    imported: str, trusted_sessions: set[str] | None = None
+) -> bool:
+    """Permit standard Isabelle2025-2 HOL/HOL-* imports and explicitly governed external sessions."""
     if imported in BASE_SESSIONS:
         return True
+    allowed_ext = trusted_sessions or set()
     if "." in imported and "/" not in imported:
         prefix, rest = imported.split(".", 1)
-        if (prefix == "HOL" or prefix.startswith("HOL-")) and ISABELLE_NAME.fullmatch(rest):
+        if (
+            prefix == "HOL" or prefix.startswith("HOL-") or prefix in allowed_ext
+        ) and ISABELLE_NAME.fullmatch(rest):
             return True
     return False
 
@@ -260,7 +264,14 @@ def resolve_local_import(imported: str, known_theories: set[str]) -> list[str]:
     return []
 
 
-def validate_isabelle_root(root_file: Path, expected_session: str, ref: str, problems: Problems) -> None:
+def validate_isabelle_root(
+    root_file: Path,
+    expected_session: str,
+    ref: str,
+    problems: Problems,
+    *,
+    trusted_sessions: set[str] | None = None,
+) -> None:
     try:
         source = root_file.read_text(encoding="utf-8")
     except OSError as exc:
@@ -269,15 +280,26 @@ def validate_isabelle_root(root_file: Path, expected_session: str, ref: str, pro
     no_comments, _, lex_errs = scan_isabelle_outer(source)
     for err in lex_errs:
         problems.error(f"Isabelle ROOT {ref} has {err}")
-    for forbidden in ("quick_and_dirty", "skip_proofs", "document_build"):
+    for forbidden in ("quick_and_dirty", "skip_proofs", "document_build", "show_results"):
         if re.search(rf"\b{forbidden}\b", no_comments):
             problems.error(f"Isabelle ROOT {ref} contains prohibited option '{forbidden}'")
-    session_pattern = re.compile(
-        rf'\bsession\s+(?:"{re.escape(expected_session)}"|{re.escape(expected_session)})\b'
+    session_decl = re.compile(
+        rf'\bsession\s+(?:"{re.escape(expected_session)}"|{re.escape(expected_session)})'
+        r'(?:\s*\([^)]*\))?\s*=\s*(?:"([^"]+)"|([A-Za-z][A-Za-z0-9_.\'-]*))\s*\+'
     )
-    if not session_pattern.search(no_comments):
-        problems.error(f"Isabelle ROOT {ref} does not declare session '{expected_session}'")
-    # Reject parent traversal in directories/theories inside ROOT
+    m = session_decl.search(no_comments)
+    if not m:
+        problems.error(
+            f"Isabelle ROOT {ref} does not declare 'session {expected_session} = <Parent> +'"
+        )
+    else:
+        parent = m.group(1) or m.group(2)
+        allowed_parents = {"HOL", "Pure"} | (trusted_sessions or set())
+        if not (parent in allowed_parents or parent.startswith("HOL-")):
+            problems.error(
+                f"Isabelle ROOT {ref} session '{expected_session}' uses unpermitted parent session '{parent}' "
+                "[fix: use HOL / HOL-* or declare the external session in project.toml trusted_sessions]"
+            )
     if ".." in no_comments:
         problems.error(f"Isabelle ROOT {ref} must not reference parent '..' paths")
 

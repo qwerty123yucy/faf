@@ -1,17 +1,28 @@
-"""Deterministic C lexical and CBMC symbol-table helpers."""
+"""Deterministic C lexical, preprocessor-output, and CBMC symbol-table helpers."""
 
 from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from .errors import Problems
 
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s*([<"])([^>"]+)[>"]', re.MULTILINE)
-FORBIDDEN_SPEC_LOOP_RE = re.compile(r"\b(while|for|goto)\b")
+FORBIDDEN_SPEC_LOOP_RE = re.compile(r"\b(while|for|do|goto)\b")
+ASSUME_CALL_RE = re.compile(r"\b(__CPROVER_assume|FAF_ASSUME)\s*\(")
+ASSERT_LIKE_CALL_RE = re.compile(r"\b(?:assert|__CPROVER_assert|FAF_CHECK|FAF_WITNESS)\s*\(")
 IDENT_CALL_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(")
 FUNC_DEF_HEAD_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+PREPROC_LINE_MARKER_RE = re.compile(r'^#\s+\d+\s+"([^"]+)"')
+IFDEF_STUB_RE = re.compile(
+    r"^\s*#\s*(?:ifdef\s+(FAF_STUB_[A-Za-z0-9_]+)|if\s+defined\s*(?:\(\s*(FAF_STUB_[A-Za-z0-9_]+)\s*\)|(FAF_STUB_[A-Za-z0-9_]+)))\s*$"
+)
+PRIV_OWNER_DEFINE_RE = re.compile(r"^\s*#\s*define\s+(FAF_PRIV_[A-Za-z0-9_]+)\s+1\b", re.MULTILINE)
+IF_ANY_RE = re.compile(r"^\s*#\s*(?:if|ifdef|ifndef)\b")
+ELSE_ELIF_RE = re.compile(r"^\s*#\s*(?:else|elif)\b")
+ENDIF_RE = re.compile(r"^\s*#\s*endif\b")
+DEFINE_LINE_RE = re.compile(r"^\s*#\s*define\b")
 
 SAFE_ASSERT_OPERATORS = {
     "sizeof",
@@ -30,6 +41,7 @@ C_KEYWORDS = {
     "else",
     "while",
     "for",
+    "do",
     "switch",
     "return",
     "sizeof",
@@ -97,6 +109,26 @@ def strip_c_comments_and_strings(source: str) -> str:
     return _scan_c_source(source, blank_strings=True)
 
 
+def _mask_preprocessor_defines(cleaned: str) -> str:
+    """Blank out #define macro definitions with spaces while preserving exact byte offsets and line numbers."""
+    lines = cleaned.splitlines(keepends=True)
+    out: list[str] = []
+    in_define = False
+    for line in lines:
+        stripped = line.rstrip("\r\n")
+        ending = line[len(stripped) :]
+        if in_define:
+            in_define = stripped.endswith("\\")
+            out.append((" " * len(stripped)) + ending)
+            continue
+        if DEFINE_LINE_RE.match(stripped):
+            in_define = stripped.endswith("\\")
+            out.append((" " * len(stripped)) + ending)
+            continue
+        out.append(line)
+    return "".join(out)
+
+
 def _line_of_offset(text: str, offset: int) -> int:
     return text.count("\n", 0, offset) + 1
 
@@ -135,12 +167,52 @@ def _extract_balanced_braces(text: str, open_brace_idx: int) -> tuple[str, int] 
     return text[open_brace_idx + 1 : i - 1], i
 
 
-def extract_c_assumptions(path: Path, ref: str) -> list[dict[str, Any]]:
-    """Extract single- or multi-line __CPROVER_assume(...) occurrences after masking comments/strings."""
+def _stub_guard_line_ranges(cleaned_source: str) -> list[tuple[int, int, str]]:
+    """Identify 1-based inclusive line ranges strictly inside `#ifdef FAF_STUB_<MODULE>` positive branches."""
+    stack: list[tuple[str | None, int, bool]] = []
+    ranges: list[tuple[int, int, str]] = []
+    lines = cleaned_source.splitlines()
+    for lineno, raw in enumerate(lines, 1):
+        m_stub = IFDEF_STUB_RE.match(raw)
+        if m_stub:
+            guard_name = next(g for g in m_stub.groups() if g)
+            stack.append((guard_name, lineno, True))
+            continue
+        if IF_ANY_RE.match(raw):
+            stack.append((None, lineno, False))
+            continue
+        if ELSE_ELIF_RE.match(raw):
+            if stack:
+                gname, start_ln, active = stack[-1]
+                if gname is not None and active:
+                    ranges.append((start_ln, lineno - 1, gname))
+                    stack[-1] = (gname, lineno, False)
+            continue
+        if ENDIF_RE.match(raw):
+            if stack:
+                gname, start_ln, active = stack.pop()
+                if gname is not None and active:
+                    ranges.append((start_ln, lineno, gname))
+    return ranges
+
+
+def extract_c_assumptions(
+    path: Path,
+    ref: str,
+    *,
+    only_stub_guards: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Extract __CPROVER_assume(...) and FAF_ASSUME(...) occurrences after masking comments, strings, and #define lines."""
     source = path.read_text(encoding="utf-8")
-    cleaned = strip_c_comments_and_strings(source)
+    cleaned_raw = strip_c_comments_and_strings(source)
+    stub_ranges = _stub_guard_ranges_map(cleaned_raw)
+    cleaned = _mask_preprocessor_defines(cleaned_raw)
     results: list[dict[str, Any]] = []
-    for match in re.finditer(r"\b__CPROVER_assume\s*\(", cleaned):
+    for match in ASSUME_CALL_RE.finditer(cleaned):
+        lineno = _line_of_offset(cleaned, match.start())
+        guard = stub_ranges.get(lineno)
+        if only_stub_guards is not None and guard not in only_stub_guards:
+            continue
         open_idx = match.end() - 1
         extracted = _extract_balanced_parens(cleaned, open_idx)
         if extracted is None:
@@ -148,14 +220,61 @@ def extract_c_assumptions(path: Path, ref: str) -> list[dict[str, Any]]:
         expr_clean, _ = extracted
         raw_expr = source[open_idx + 1 : open_idx + 1 + len(expr_clean)]
         compact = " ".join(raw_expr.split())
-        results.append(
-            {
-                "file": ref,
-                "line": _line_of_offset(source, match.start()),
-                "expression": compact,
-            }
-        )
+        entry: dict[str, Any] = {
+            "file": ref,
+            "line": lineno,
+            "expression": compact,
+        }
+        if guard is not None:
+            entry["stub_guard"] = guard
+        results.append(entry)
     return results
+
+
+def _stub_guard_ranges_map(cleaned_source: str) -> dict[int, str]:
+    line_to_guard: dict[int, str] = {}
+    for start_ln, end_ln, gname in _stub_guard_line_ranges(cleaned_source):
+        for ln in range(start_ln, end_ln + 1):
+            line_to_guard.setdefault(ln, gname)
+    return line_to_guard
+
+
+def extract_stub_guards(path: Path) -> list[str]:
+    """Return sorted `FAF_STUB_<MODULE>` guard names declared in a C contract header."""
+    cleaned = strip_c_comments_and_strings(path.read_text(encoding="utf-8"))
+    return sorted({gname for _, _, gname in _stub_guard_line_ranges(cleaned) if gname})
+
+
+def active_stub_guards(defines: Sequence[str]) -> set[str]:
+    """Extract enabled `FAF_STUB_<MODULE>` guard names from preprocessor define strings."""
+    guards: set[str] = set()
+    for d in defines:
+        key, _, val = d.partition("=")
+        if key.startswith("FAF_STUB_") and val != "0":
+            guards.add(key)
+    return guards
+
+
+def extract_priv_ownership_macros(path: Path) -> list[str]:
+    """Return sorted `FAF_PRIV_<MODULE>` macros defined to 1 in an owning C source file."""
+    cleaned = strip_c_comments_and_strings(path.read_text(encoding="utf-8"))
+    return sorted(set(PRIV_OWNER_DEFINE_RE.findall(cleaned)))
+
+
+def contract_defines_stub(path: Path, stub_name: str, enabled_guards: set[str]) -> bool:
+    """Check whether `path` defines `stub_name` inside an enabled `#ifdef FAF_STUB_<MODULE>` slice."""
+    if not enabled_guards:
+        return False
+    cleaned = strip_c_comments_and_strings(path.read_text(encoding="utf-8"))
+    lines = cleaned.splitlines()
+    active_slices: list[str] = []
+    for start_ln, end_ln, gname in _stub_guard_line_ranges(cleaned):
+        if gname in enabled_guards:
+            active_slices.append("\n".join(lines[start_ln - 1 : end_ln]))
+    if not active_slices:
+        return False
+    joined = "\n".join(active_slices)
+    return bool(re.search(rf"\b{re.escape(stub_name)}\s*\([^;{{}}]*\)\s*\{{", joined))
 
 
 def parse_c_includes(source: str) -> list[str]:
@@ -163,41 +282,102 @@ def parse_c_includes(source: str) -> list[str]:
 
 
 def validate_c_contract_header(path: Path, ref: str, problems: Problems) -> list[str]:
-    """Validate a governed pure C contract header (*_spec.h / *_stub.h) and return its #include targets."""
+    """Validate a governed single-source C contract header and return its #include targets.
+
+    - Loops (while/for/do/goto) are prohibited everywhere in contract headers.
+    - Pure specification code (outside `#ifdef FAF_STUB_<MODULE>`) must not contain
+      __CPROVER_assume or FAF_ASSUME.
+    - Dual caller stubs inside `#ifdef FAF_STUB_<MODULE>` may use FAF_ASSUME /
+      __CPROVER_assume to constrain nondeterministic outputs to the postcondition.
+    """
     try:
         source = path.read_text(encoding="utf-8")
     except OSError as exc:
         problems.error(f"cannot read C contract header {ref}: {exc}")
         return []
-    cleaned = strip_c_comments_and_strings(source)
-    assumes = extract_c_assumptions(path, ref)
-    if assumes:
-        line = assumes[0]["line"]
-        problems.error(
-            f"governed C contract header {ref}:{line} contains __CPROVER_assume "
-            "[fix: keep contract headers pure; place __CPROVER_assume preconditions in the CBMC harness]"
-        )
+    cleaned_raw = strip_c_comments_and_strings(source)
+    guard_map = _stub_guard_ranges_map(cleaned_raw)
+    cleaned = _mask_preprocessor_defines(cleaned_raw)
+
+    for match in ASSUME_CALL_RE.finditer(cleaned):
+        line = _line_of_offset(cleaned, match.start())
+        if line not in guard_map:
+            problems.error(
+                f"governed C contract header {ref}:{line} contains '{match.group(1)}' outside "
+                "'#ifdef FAF_STUB_<MODULE>' [fix: keep pure spec functions assume-free; place "
+                "caller-stub postcondition assumptions inside '#ifdef FAF_STUB_<MODULE>' or "
+                "harness preconditions in the CBMC harness]"
+            )
+            break
+
     loop_match = FORBIDDEN_SPEC_LOOP_RE.search(cleaned)
     if loop_match:
         line = _line_of_offset(cleaned, loop_match.start())
         kw = loop_match.group(1)
         problems.error(
             f"governed C contract header {ref}:{line} contains '{kw}' "
-            "[fix: contract headers must define loop-free single-step functions]"
+            "[fix: contract headers must define loop-free single-step functions and stubs]"
         )
     return parse_c_includes(source)
 
 
+def check_preprocessed_contract_slice(
+    preprocessed_stdout: str,
+    target_contract_path: Path,
+    ref: str,
+    *,
+    forbid_assume: bool,
+) -> list[str]:
+    """Inspect `cc -E` output belonging to target_contract_path to block macro-hidden loops or assumes."""
+    target_resolved = target_contract_path.resolve()
+    relevant_lines: list[str] = []
+    in_target = False
+
+    for raw_line in preprocessed_stdout.splitlines():
+        m = PREPROC_LINE_MARKER_RE.match(raw_line)
+        if m:
+            marker_file = m.group(1)
+            if marker_file.startswith("<"):
+                in_target = False
+            else:
+                try:
+                    in_target = Path(marker_file).resolve() == target_resolved
+                except OSError:
+                    in_target = False
+            continue
+        if in_target:
+            relevant_lines.append(raw_line)
+
+    cleaned = strip_c_comments_and_strings("\n".join(relevant_lines))
+    errors: list[str] = []
+    loop_m = FORBIDDEN_SPEC_LOOP_RE.search(cleaned)
+    if loop_m:
+        errors.append(
+            f"preprocessed C contract header {ref} expands to prohibited loop keyword '{loop_m.group(1)}' "
+            "[fix: remove loops from macros/functions in the contract header]"
+        )
+    if forbid_assume and re.search(r"\b__CPROVER_assume\s*\(", cleaned):
+        errors.append(
+            f"preprocessed C contract header {ref} expands to '__CPROVER_assume' in pure/self-verification mode "
+            "[fix: a module must not enable its own FAF_STUB_* macro or hide __CPROVER_assume in spec macros]"
+        )
+    return errors
+
+
 def find_calls_in_harness_assertions(
-    path: Path, excluded_functions: set[str] | None = None
+    path: Path,
+    excluded_functions: set[str] | None = None,
+    *,
+    allowed_pure_callees: set[str] | None = None,
 ) -> list[tuple[int, str, str, str]]:
-    """Detect function calls nested inside assert(...) or __CPROVER_assert(...) across all non-stub functions in path."""
+    """Detect side-effecting function calls nested inside assert / __CPROVER_assert / FAF_CHECK / FAF_WITNESS."""
     excluded = excluded_functions or set()
+    pure_allowed = (allowed_pure_callees or set()) | SAFE_ASSERT_OPERATORS
     try:
         source = path.read_text(encoding="utf-8")
     except OSError:
         return []
-    cleaned = strip_c_comments_and_strings(source)
+    cleaned = _mask_preprocessor_defines(strip_c_comments_and_strings(source))
     violations: list[tuple[int, str, str, str]] = []
 
     idx = 0
@@ -214,7 +394,6 @@ def find_calls_in_harness_assertions(
             idx = m.end()
             continue
         _, after_args = args_res
-        # Skip optional __attribute__((...)) annotations between ')' and '{'
         probe = after_args
         while True:
             ws = re.match(r"\s*", cleaned[probe:])
@@ -240,7 +419,7 @@ def find_calls_in_harness_assertions(
             continue
 
         body_start = probe + 1
-        for am in re.finditer(r"\b(?:assert|__CPROVER_assert)\s*\(", body_clean):
+        for am in ASSERT_LIKE_CALL_RE.finditer(body_clean):
             open_p = am.end() - 1
             cond_res = _extract_balanced_parens(body_clean, open_p)
             if cond_res is None:
@@ -248,7 +427,7 @@ def find_calls_in_harness_assertions(
             cond_clean, _ = cond_res
             for cm in IDENT_CALL_RE.finditer(cond_clean):
                 callee = cm.group(1)
-                if callee in SAFE_ASSERT_OPERATORS:
+                if callee in pure_allowed:
                     continue
                 abs_offset = body_start + am.start()
                 lineno = _line_of_offset(source, abs_offset)
@@ -257,6 +436,27 @@ def find_calls_in_harness_assertions(
                 )
                 violations.append((lineno, fn_name, callee, raw_cond))
     return violations
+
+
+def extract_inline_function_names(path: Path) -> set[str]:
+    """Return static inline pure helper names defined in a governed C contract header."""
+    try:
+        source = path.read_text(encoding="utf-8")
+    except OSError:
+        return set()
+    cleaned_raw = strip_c_comments_and_strings(source)
+    guard_map = _stub_guard_ranges_map(cleaned_raw)
+    cleaned = _mask_preprocessor_defines(cleaned_raw)
+    names: set[str] = set()
+    for m in re.finditer(
+        r"\bstatic\s+inline\b[^{;]*?\b([A-Za-z_][A-Za-z0-9_]*)\s*\(", cleaned, re.DOTALL
+    ):
+        lineno = _line_of_offset(cleaned, m.start())
+        if lineno not in guard_map:
+            ident = m.group(1)
+            if ident not in C_KEYWORDS:
+                names.add(ident)
+    return names
 
 
 def parse_cbmc_symbol_table_text(stdout: str) -> dict[str, dict[str, Any]]:
@@ -351,8 +551,7 @@ def rename_c_external_identifiers(source: str, symbols: set[str], prefix: str) -
     brace_is_record: list[bool] = []
 
     while i < n:
-        # Preserve preprocessor #include lines verbatim
-        if (i == 0 or source[i - 1] == "\n"):
+        if i == 0 or source[i - 1] == "\n":
             inc_m = re.match(r"[ \t]*#[ \t]*include[^\n]*", source[i:])
             if inc_m:
                 out.append(inc_m.group(0))
@@ -411,11 +610,7 @@ def rename_c_external_identifiers(source: str, symbols: set[str], prefix: str) -
                 i += 1
             ident = source[start:i]
             in_record = bool(brace_is_record and brace_is_record[-1])
-            if (
-                ident in symbols
-                and not in_record
-                and prev_sig not in {".", "->", "##"}
-            ):
+            if ident in symbols and not in_record and prev_sig not in {".", "->", "##"}:
                 out.append(f"{prefix}{ident}")
             else:
                 out.append(ident)

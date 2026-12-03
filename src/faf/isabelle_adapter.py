@@ -1,4 +1,4 @@
-"""Qualified Isabelle adapter (isabelle.v1): kernel build, zero-axiom/oracle audit, contract_predicate aconv check, and sealing verification."""
+"""Qualified Isabelle2025-2 adapter (isabelle.v1): kernel build, Defs/Typedef zero-axiom audit, Term.aconv check, and Thm_Name sealing verification."""
 
 from __future__ import annotations
 
@@ -11,13 +11,15 @@ from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape
 
+from . import QUALIFIED_ISABELLE_VERSION
 from .bundle import wrap_envelope
 from .errors import AssuranceError
 from .runner import ProcessRunner
 from .schema_json import file_sha256
+from .workspace import ref_for_resolved, resolve_repo_ref
 
-AUDIT_SESSION = "FAF8_Isabelle_Audit"
-AUDIT_THEORY = "FAF8_Isabelle_Audit"
+AUDIT_SESSION = "FAF_Isabelle_Audit"
+AUDIT_THEORY = "FAF_Isabelle_Audit"
 
 
 def _isa_quote(value: str) -> str:
@@ -80,7 +82,18 @@ def _audit_theory(
     contract_predicate: str | None,
     local_theory_names: list[str],
     output_tsv: Path,
+    own_theory_names: list[str] | None = None,
 ) -> str:
+    """Generate Isabelle2025-2 Pure/HOL kernel audit theory.
+
+    Uses verified Isabelle2025-2 APIs:
+    - Theory.defs_of + Defs.all_specifications_of for constant definitions
+    - Typedef.type_definition (with Logic.unconstrainT OFCLASS premises) for typedef/record/datatype
+    - Logic.dest_arity / Logic.dest_classrel (with OFCLASS premises) for typeclass instantiations
+    - Module-boundary-scoped Proofterm/Thm_Deps walk so provider internal proofs are not conflated
+      with consumer boundary violations, while consumer internal helpers are walked transitively
+    - Syntax.read_term + HOLogic.mk_Trueprop + Term.aconv for contract_predicate matching
+    """
     imports = sorted(
         {
             _isa_quote(f"{parent_session}.{theory_name}"),
@@ -92,7 +105,24 @@ def _audit_theory(
         }
     )
     local_prefixes = ", ".join(
-        _isa_quote(_b64(f"{parent_session}.{t}.")) for t in sorted(set(local_theory_names))
+        _isa_quote(_b64(f"{parent_session}.{t}."))
+        for t in sorted(set(local_theory_names))
+    ) + (
+        ", "
+        + ", ".join(_isa_quote(_b64(f"{t}.")) for t in sorted(set(local_theory_names)))
+        if local_theory_names
+        else ""
+    )
+    own_set = sorted(set(own_theory_names if own_theory_names is not None else [theory_name]))
+    own_theories_ml = ", ".join(
+        _isa_quote(_b64(name))
+        for t in own_set
+        for name in (f"{parent_session}.{t}", t)
+    )
+    own_prefixes_ml = ", ".join(
+        _isa_quote(_b64(pref))
+        for t in own_set
+        for pref in (f"{parent_session}.{t}.", f"{t}.")
     )
     pred_b64 = _isa_quote(_b64(contract_predicate or ""))
     return f'''theory {AUDIT_THEORY}
@@ -108,6 +138,8 @@ val expected_theory = decode {_isa_quote(_b64(theory_name))};
 val theorem_name = decode {_isa_quote(_b64(theorem_name))};
 val contract_pred = decode {pred_b64};
 val local_prefixes = map decode [{local_prefixes}];
+val own_theories = map decode [{own_theories_ml}];
+val own_prefixes = map decode [{own_prefixes_ml}];
 
 val thy = Thy_Info.get_theory (parent_session ^ "." ^ expected_theory);
 val qualified = expected_theory ^ "." ^ theorem_name;
@@ -125,23 +157,91 @@ val oracles =
   |> distinct (op =)
   |> sort_strings;
 
-(* Transitive theorem & axiom nodes in proof_body *)
-val body_node = Proofterm.strip_thm_body (Thm.proof_body_of thm);
+(* Module-boundary-scoped proof graph walk:
+   - Recurse through anonymous nodes and theorems belonging to the obligation's own module
+     (catching consumer-local helpers that sneakily unfold a provider definition).
+   - Stop at the boundary when entering a foreign module/library theorem so the provider's
+     own internal proof of its exported contract lemma is not misattributed to the consumer. *)
+val lookup = Global_Theory.lookup_thm_id thy;
+fun is_own_node thm_node name =
+  member (op =) own_theories (Proofterm.thm_node_theory_name thm_node)
+  orelse exists (fn pref => String.isPrefix pref name) own_prefixes;
+
+fun walk_boundary (i, thm_node) (seen, acc) =
+  if Intset.member seen i then (seen, acc)
+  else
+    let
+      val seen' = Intset.insert i seen;
+      val thm_id = Proofterm.thm_id (i, thm_node);
+      val name =
+        (case lookup thm_id of
+          SOME ((n, _), _) => n
+        | NONE => #1 (Proofterm.thm_node_name thm_node));
+    in
+      if name = "" orelse is_own_node thm_node name then
+        fold walk_boundary (Proofterm.thm_node_thms thm_node)
+          (seen', if name = "" then acc else insert (op =) name acc)
+      else
+        (seen', insert (op =) name acc)
+    end;
+
+val (_, boundary_thms_raw) =
+  fold walk_boundary (Thm.thm_deps (Thm.transfer thy thm)) (Intset.empty, []);
 val transitive_thms =
-  Proofterm.fold_body_thms
-    (fn {{thm_name, ...}} => insert (op =) (Thm_Name.print thm_name))
-    [body_node] []
+  boundary_thms_raw
+  |> filter (fn s => s <> "")
+  |> distinct (op =)
   |> sort_strings;
 
-(* Detect any non-definitional axioms introduced inside candidate local theories *)
-val all_axioms = map fst (Theory.all_axioms_of thy);
-fun is_local_axiom ax_name =
-  exists (fn pref => String.isPrefix pref ax_name) local_prefixes
-  andalso not (String.isSubstring ".arity_type_" ax_name)
-  andalso not (String.isSuffix "_def" ax_name)
-  andalso not (String.isSuffix "_def_raw" ax_name);
+(* Structural kernel check for conservative vs non-definitional local axioms in Isabelle2025-2 *)
+val defs = Theory.defs_of thy;
+val def_axiom_names =
+  Defs.all_specifications_of defs
+  |> maps #2
+  |> map_filter #def
+  |> Symtab.make_set;
+
+fun is_inhabited_prem prem =
+  (case HOLogic.dest_Trueprop prem of
+    Const ("HOL.Ex", _) $ Abs (_, _, Const ("Set.member", _) $ Bound 0 $ _) => true
+  | _ => false)
+  handle TERM _ => false;
+
+fun is_typedef_axiom tm =
+  let
+    val prems = Logic.strip_imp_prems tm;
+    val concl = Logic.strip_imp_concl tm;
+    val body = HOLogic.dest_Trueprop concl;
+  in
+    (case Term.strip_comb body of
+      (Const ("Typedef.type_definition", _), [_, _, _]) =>
+        (case rev prems of
+          inh :: rest =>
+            is_inhabited_prem inh andalso forall (can Logic.dest_of_class) rest
+        | [] => false)
+    | _ => false)
+  end handle TERM _ => false;
+
+fun is_sort_axiom tm =
+  let
+    val prems = Logic.strip_imp_prems tm;
+    val concl = Logic.strip_imp_concl tm;
+  in
+    forall (can Logic.dest_of_class) prems
+    andalso (can Logic.dest_arity concl orelse can Logic.dest_classrel concl)
+  end;
+
+fun is_conservative_axiom (ax_name, ax_tm) =
+  Symtab.defined def_axiom_names ax_name
+  orelse is_typedef_axiom ax_tm
+  orelse is_sort_axiom ax_tm;
+
 val candidate_axioms =
-  filter is_local_axiom all_axioms
+  Theory.all_axioms_of thy
+  |> filter (fn (ax_name, ax_tm) =>
+      exists (fn pref => String.isPrefix pref ax_name) local_prefixes
+      andalso not (is_conservative_axiom (ax_name, ax_tm)))
+  |> map fst
   |> distinct (op =)
   |> sort_strings;
 
@@ -150,10 +250,13 @@ val pred_matched =
   else
     let
       val ctxt = Proof_Context.init_global thy;
-      val pred_term = Proof_Context.read_term_proper ctxt contract_pred;
-      val expected_prop = HOLogic.mk_Trueprop pred_term;
+      val raw_t = Syntax.read_term ctxt contract_pred;
+      val expected_prop =
+        if fastype_of raw_t = propT then raw_t
+        else HOLogic.mk_Trueprop (Syntax.read_term ctxt ("(" ^ contract_pred ^ ") :: bool"));
     in
-      if Pattern.aeq (Thm.full_prop_of thm, expected_prop) then "true" else "false"
+      if Term.aconv (Logic.unvarify_global (Thm.full_prop_of thm), Logic.unvarify_global expected_prop)
+      then "true" else "false"
     end;
 
 val row =
@@ -169,35 +272,20 @@ end
 '''
 
 
-def _resolve_repo_ref(ref: str, repo_roots: dict[str, Path]) -> Path:
-    repo, rel = ref.split(":", 1)
-    if repo not in repo_roots:
-        raise AssuranceError(f"unbound repository '{repo}' in '{ref}'")
-    root = repo_roots[repo].resolve()
-    resolved = (root / rel).resolve()
-    if not resolved.is_relative_to(root):
-        raise AssuranceError(f"path escapes repository '{repo}': {ref}")
-    return resolved
-
-
-def _ref_for_resolved(path: Path, repo_roots: dict[str, Path]) -> str | None:
-    resolved = path.resolve()
-    matches = [
-        (ident, root.resolve())
-        for ident, root in repo_roots.items()
-        if resolved.is_relative_to(root.resolve())
-    ]
-    if not matches:
-        return None
-    ident, root = max(matches, key=lambda item: len(item[1].parts))
-    return f"{ident}:{resolved.relative_to(root).as_posix()}"
-
-
 def _write_artifact(out_dir: Path, name: str, stdout: str, stderr: str = "") -> dict[str, str]:
     path = out_dir / name
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(stdout + (f"\n[stderr]\n{stderr}" if stderr else ""), encoding="utf-8")
     return {"path": name, "sha256": file_sha256(path)}
+
+
+def _strip_fact_index(fact_name: str) -> str:
+    """Normalize 'foo.simps(1)' -> 'foo.simps' if any index suffix is present."""
+    if fact_name.endswith(")") and "(" in fact_name:
+        base, idx = fact_name.rsplit("(", 1)
+        if idx[:-1].isdigit():
+            return base
+    return fact_name
 
 
 def _check_proofterm_sealing(
@@ -206,23 +294,24 @@ def _check_proofterm_sealing(
     transitive_thms: list[str],
     modules_model: list[dict[str, Any]],
 ) -> list[str]:
-    """Verify transitive Proofterm theorem deps do not pull unexported facts from provider modules."""
+    """Verify transitive kernel theorem deps do not pull private theories or unexported definitions."""
     mod_by_id = {m["id"]: m for m in modules_model}
     current_mod = mod_by_id.get(obligation_module, {})
     allowed_deps = set(current_mod.get("dependencies", []))
 
     theory_to_mod_vis: dict[str, tuple[str, str]] = {}
+    theory_sealed_defs: dict[str, set[str]] = {}
     exports_by_mod: dict[str, set[str]] = {}
     for m in modules_model:
         mid = m["id"]
         exports_by_mod[mid] = set(m.get("exports", []))
         for t in m.get("theories", []):
             theory_to_mod_vis[t["name"]] = (mid, t["visibility"])
+            theory_sealed_defs[t["name"]] = set(t.get("definitions", []))
 
     violations: list[str] = []
     for raw_thm in transitive_thms:
-        # Format in Proofterm may be "<Session>.<Theory>.<fact>" or "<Theory>.<fact>"
-        cleaned = raw_thm
+        cleaned = _strip_fact_index(raw_thm)
         if cleaned.startswith(f"{session}."):
             cleaned = cleaned[len(session) + 1 :]
         if "." not in cleaned:
@@ -239,11 +328,19 @@ def _check_proofterm_sealing(
         if vis != "contract":
             violations.append(f"private-theory:{cleaned}")
             continue
-        # Allow standard type/record infrastructure facts generated by Isabelle
-        if "arity_type_" in rest or rest.endswith((".simps", ".cases", ".induct")) and f"{thy_name}.{rest}" in exports_by_mod[provider_mod]:
-            continue
-        if rest.endswith("_def") and f"{thy_name}.{rest}" not in exports_by_mod[provider_mod]:
-            violations.append(f"unexported-def:{thy_name}.{rest}")
+
+        sealed_defs = theory_sealed_defs.get(thy_name, set())
+        exported = exports_by_mod[provider_mod]
+        for def_name in sealed_defs:
+            for suffix in ("_def", ".simps", ".elims", ".cases", ".induct"):
+                cand = f"{def_name}{suffix}"
+                qual = f"{thy_name}.{cand}"
+                if rest == cand and qual not in exported:
+                    violations.append(f"unexported-def:{qual}")
+        if rest.endswith("_def") and f"{thy_name}.{rest}" not in exported:
+            base_def = rest[: -len("_def")]
+            if base_def in sealed_defs:
+                violations.append(f"unexported-def:{thy_name}.{rest}")
     return sorted(set(violations))
 
 
@@ -254,10 +351,17 @@ def run_isabelle_validation(
     repo_roots: dict[str, Path],
     work_dir: Path,
     *,
+    shared_home_dir: Path | None = None,
     timeout_seconds: int = 1800,
     memory_mb: int | None = None,
     threads: int | None = None,
 ) -> dict[str, Any]:
+    ver = str(trust_policy.get("toolchain_version", ""))
+    if ver != QUALIFIED_ISABELLE_VERSION and not ver.startswith(f"{QUALIFIED_ISABELLE_VERSION}:"):
+        raise AssuranceError(
+            f"Isabelle obligation {obligation['id']} requires '{QUALIFIED_ISABELLE_VERSION}', got '{ver}'"
+        )
+
     isa_cfg = obligation["isabelle"]
     session = str(isa_cfg["session"])
     theory = str(isa_cfg["theory"])
@@ -266,7 +370,7 @@ def run_isabelle_validation(
 
     work_dir.mkdir(parents=True, exist_ok=True)
     out_dir = work_dir / "output"
-    home_dir = work_dir / "home"
+    home_dir = (shared_home_dir if shared_home_dir is not None else (work_dir / "home")).resolve()
     audit_dir = work_dir / "audit"
     out_dir.mkdir(parents=True, exist_ok=True)
     home_dir.mkdir(parents=True, exist_ok=True)
@@ -277,20 +381,32 @@ def run_isabelle_validation(
     runner = ProcessRunner(home_dir, extra_path_dirs=[toolchain_root / "bin"])
     font_env = _fontconfig_env(toolchain_root, audit_dir, home_dir)
 
-    session_root = _resolve_repo_ref(str(isa_cfg["session_root"]), repo_roots)
+    session_root = resolve_repo_ref(str(isa_cfg["session_root"]), repo_roots)
     root_file = session_root / "ROOT"
     if not root_file.is_file():
         raise AssuranceError(f"missing Isabelle ROOT file: {root_file}")
 
     local_theory_names = [
+        t["name"] for m in modules_model for t in m.get("theories", [])
+    ]
+    own_theory_names = [
         t["name"]
         for m in modules_model
+        if m.get("id") == obligation["module"]
         for t in m.get("theories", [])
     ]
     audit_tsv = out_dir / "audit.tsv"
     (audit_dir / "ROOT").write_text(_audit_root(session), encoding="utf-8")
     (audit_dir / f"{AUDIT_THEORY}.thy").write_text(
-        _audit_theory(session, theory, theorem, contract_pred, local_theory_names, audit_tsv),
+        _audit_theory(
+            session,
+            theory,
+            theorem,
+            contract_pred,
+            local_theory_names,
+            audit_tsv,
+            own_theory_names=own_theory_names,
+        ),
         encoding="utf-8",
     )
 
@@ -343,7 +459,7 @@ def run_isabelle_validation(
         raise AssuranceError(f"Isabelle source listing failed for {obligation['id']}")
 
     sources_map: dict[str, str] = {}
-    root_ref = _ref_for_resolved(root_file, repo_roots)
+    root_ref = ref_for_resolved(root_file, repo_roots)
     if root_ref:
         sources_map[root_ref] = file_sha256(root_file)
     for raw_line in list_run.stdout.splitlines():
@@ -351,16 +467,14 @@ def run_isabelle_validation(
         if not p.is_absolute() or p.suffix != ".thy":
             continue
         resolved = p.resolve()
-        ref = _ref_for_resolved(resolved, repo_roots)
+        ref = ref_for_resolved(resolved, repo_roots)
         if ref is not None:
             sources_map[ref] = file_sha256(resolved)
         elif not resolved.is_relative_to(toolchain_root):
             raise AssuranceError(f"Isabelle used theory outside bound repositories: {resolved}")
 
     declared_thy_refs = {
-        t["ref"]
-        for m in modules_model
-        for t in m.get("theories", [])
+        t["ref"] for m in modules_model for t in m.get("theories", [])
     }
     undeclared_thys = sorted(
         ref for ref in sources_map if ref.endswith(".thy") and ref not in declared_thy_refs
@@ -426,7 +540,7 @@ def run_isabelle_validation(
         raise AssuranceError(f"Isabelle theorem depends on oracles: {oracles}")
     if candidate_axioms:
         raise AssuranceError(
-            f"Isabelle candidate theories introduced disallowed axioms: {candidate_axioms}"
+            f"Isabelle candidate theories introduced non-definitional axioms: {candidate_axioms}"
         )
     if contract_pred is not None and not pred_matched:
         raise AssuranceError(
@@ -441,7 +555,8 @@ def run_isabelle_validation(
             f"Isabelle kernel proof violated contract sealing: {sealing_violations}"
         )
 
-    shutil.rmtree(home_dir, ignore_errors=True)
+    if shared_home_dir is None:
+        shutil.rmtree(home_dir, ignore_errors=True)
     shutil.rmtree(audit_dir, ignore_errors=True)
     return {
         "execution": {
@@ -455,14 +570,16 @@ def run_isabelle_validation(
             "expected_theory": theory,
             "actual_theory": actual_theory,
             "theorem": theorem,
-            "contract_predicate": contract_pred,
-            "contract_predicate_matched": pred_matched,
+            "qualified_theorem": f"{theory}.{theorem}",
             "proposition": proposition,
             "proposition_sha256": hashlib.sha256(proposition.encode("utf-8")).hexdigest(),
-            "skip_proof": False,
-            "oracles": [],
-            "candidate_axioms": [],
-            "sealing_violations": [],
+            "contract_predicate": contract_pred,
+            "contract_predicate_matched": pred_matched if contract_pred is not None else None,
+            "grounding": list(isa_cfg.get("grounding", [])),
+            "skip_proof": skip_proof,
+            "oracles": oracles,
+            "candidate_axioms": candidate_axioms,
+            "sealing_violations": sealing_violations,
             "dependencies_count": len(transitive_deps),
         },
         "artifacts": artifacts,
@@ -478,6 +595,7 @@ def run_isabelle_receipt(
     repo_roots: dict[str, Path],
     work_dir: Path,
     *,
+    shared_home_dir: Path | None = None,
     timeout_seconds: int = 1800,
     memory_mb: int | None = None,
     threads: int | None = None,
@@ -488,6 +606,7 @@ def run_isabelle_receipt(
         full_trust_policy,
         repo_roots,
         work_dir,
+        shared_home_dir=shared_home_dir,
         timeout_seconds=timeout_seconds,
         memory_mb=memory_mb,
         threads=threads,

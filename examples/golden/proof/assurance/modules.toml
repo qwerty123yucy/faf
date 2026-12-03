@@ -2,17 +2,25 @@ schema_version = 1
 
 [[modules]]
 id = "lock"
-contracts = ["proof:formal/Lock_Contract.thy"]
+contracts = [
+  "proof:contracts/lock_contract.h",
+  "proof:formal/Lock_Contract.thy",
+]
 exports = [
   "Lock_Contract.acquire_establishes_owner",
   "Lock_Contract.final_release_clears_owner",
 ]
 private = []
 dependencies = []
+bridge_note = "lock_spec_state_t (uint32_t owner, uint32_t depth) projects to Isabelle2025-2 lock_state (0 -> None, >=1 -> Some who, depth <= 2^32 - 1) with identical 0 / -1 / -2 return codes."
 
 [[modules]]
 id = "tx"
-contracts = ["proof:formal/Tx_Contract.thy"]
+contracts = [
+  "proof:contracts/tx_contract.h",
+  "proof:formal/Tx_Contract.thy",
+]
 exports = ["Tx_Contract.tx_preserves_clean_release_spec"]
 private = ["proof:formal/Tx_Proof.thy"]
 dependencies = ["lock"]
+bridge_note = "tx_execute_atomic lock-acquire / critical-section / release protocol projects to Isabelle2025-2 Tx_Contract.run_tx over Lock_Contract."

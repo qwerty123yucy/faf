@@ -1,56 +1,35 @@
-"""Single-page transparency audit, contract-stub provenance, attestation state, and governed diffing."""
+"""Single-page transparency audit, contract-stub provenance, Isabelle2025-2 C-grounding status, and governed diffing."""
 
 from __future__ import annotations
 
-import re
-from pathlib import Path
 from typing import Any
 
-from .c_syntax import extract_c_assumptions, parse_c_includes, strip_c_comments_and_strings
+from .c_syntax import active_stub_guards, contract_defines_stub
 from .model import AssuranceProject
 from .schema_json import canonical_sha256, file_sha256
 
 
-def _collect_reachable_contract_headers(
-    project: AssuranceProject, harness_path: Path
-) -> list[str]:
-    """Walk #include directives starting from harness_path across declared module C contract headers."""
-    visited: set[str] = set()
-    queue: list[Path] = [harness_path]
-    while queue:
-        cur = queue.pop()
-        try:
-            incs = parse_c_includes(cur.read_text(encoding="utf-8"))
-        except OSError:
-            continue
-        for inc in incs:
-            for ref, _, vis in project._resolve_c_include_owner(inc):
-                if vis == "contract" and ref not in visited:
-                    visited.add(ref)
-                    p = project.resolve_ref(ref, "contract header", must_exist=False, track=False)
-                    if p is not None and p.is_file():
-                        queue.append(p)
-    return sorted(visited)
-
-
 def _classify_stubs_statically(
-    project: AssuranceProject, stubs: list[str], contract_refs: list[str]
+    project: AssuranceProject,
+    stubs: list[str],
+    contract_refs: list[str],
+    defines: tuple[str, ...],
 ) -> tuple[list[str], list[str]]:
     """Classify declared stubs into contract-backed ('fn@ref') vs ad-hoc harness stubs."""
+    enabled = active_stub_guards(defines)
     defined_in_contract: dict[str, str] = {}
     for cref in contract_refs:
         cpath = project.resolve_ref(cref, "contract header", must_exist=False, track=False)
         if cpath is None or not cpath.is_file():
             continue
         try:
-            cleaned = strip_c_comments_and_strings(cpath.read_text(encoding="utf-8"))
+            for sname in stubs:
+                if sname not in defined_in_contract and contract_defines_stub(
+                    cpath, sname, enabled
+                ):
+                    defined_in_contract[sname] = cref
         except OSError:
             continue
-        for sname in stubs:
-            if sname not in defined_in_contract and re.search(
-                rf"\b{re.escape(sname)}\s*\([^;{{}}]*\)\s*\{{", cleaned
-            ):
-                defined_in_contract[sname] = cref
     c_backed = [f"{s}@{defined_in_contract[s]}" for s in stubs if s in defined_in_contract]
     adhoc = [s for s in stubs if s not in defined_in_contract]
     return c_backed, adhoc
@@ -114,6 +93,21 @@ def _compute_attestation_map(
     return result
 
 
+def _compute_grounding_status(
+    grounding_ids: list[str], attestation_by_id: dict[str, str]
+) -> str:
+    if not grounding_ids:
+        return "abstract"
+    states = [attestation_by_id.get(gid, "unknown") for gid in grounding_ids]
+    if all(s == "attested" for s in states):
+        return "attested"
+    if any(s == "open" for s in states):
+        return "incomplete"
+    if any(s == "stale" for s in states):
+        return "stale"
+    return "unattested"
+
+
 def build_audit_report(
     project: AssuranceProject,
     previous_governed: dict[str, Any] | None = None,
@@ -121,7 +115,6 @@ def build_audit_report(
 ) -> dict[str, Any]:
     governed = project.governed_projection()
     governed_sha256 = canonical_sha256(governed)
-    contract_c_set = project.all_contract_c_headers()
     attestation_by_id = _compute_attestation_map(project, governed, attested_bundle)
 
     counts_by_tier_status: dict[str, int] = {}
@@ -149,25 +142,9 @@ def build_audit_report(
             )
 
         if obl.cbmc is not None:
-            assumptions: list[dict[str, Any]] = []
-            contract_headers: list[str] = []
-            shim_headers: list[str] = []
-            hpath = project.resolve_ref(obl.cbmc.harness, "harness", must_exist=True, track=False)
-            if hpath is not None and hpath.is_file():
-                assumptions.extend(extract_c_assumptions(hpath, obl.cbmc.harness))
-                contract_headers = _collect_reachable_contract_headers(project, hpath)
-            for inc in obl.cbmc.includes:
-                if inc.startswith("proof:"):
-                    inc_dir = project.resolve_ref(inc, "shim dir", expect_dir=True, track=False)
-                    if inc_dir is not None:
-                        for hdr in sorted(inc_dir.rglob("*.h")):
-                            if hdr.is_file() and not hdr.is_symlink():
-                                href = project.ref_for_path(hdr)
-                                if href and href not in contract_c_set:
-                                    shim_headers.append(href)
-                                    assumptions.extend(extract_c_assumptions(hdr, href))
+            fp = project.collect_cbmc_static_footprint(obl)
             c_stubs, adhoc_stubs = _classify_stubs_statically(
-                project, list(obl.cbmc.stubs), contract_headers
+                project, list(obl.cbmc.stubs), fp["contract_headers"], obl.cbmc.defines
             )
             is_impl = len(obl.cbmc.sources) > 0
             cbmc_transparency.append(
@@ -179,23 +156,25 @@ def build_audit_report(
                     "attestation": att,
                     "harness": obl.cbmc.harness,
                     "entry": obl.cbmc.entry,
+                    "contract_header": obl.cbmc.contract_header,
                     "sources": list(obl.cbmc.sources),
                     "unwind": obl.cbmc.unwind,
                     "disabled_checks": list(obl.cbmc.disable_checks),
                     "stubs": list(obl.cbmc.stubs),
                     "contract_stubs": c_stubs,
                     "adhoc_stubs": adhoc_stubs,
-                    "contract_headers": contract_headers,
-                    "shim_headers": sorted(set(shim_headers)),
-                    "assumptions": assumptions,
-                    "mutations": [m.id for m in obl.cbmc.mutations],
-                    "fault_sensitivity_unprobed": is_impl
+                    "contract_headers": fp["contract_headers"],
+                    "shim_headers": fp["shim_headers"],
+                    "assumptions": fp["assumptions"],
+                    "witnesses": list(obl.cbmc.witnesses),
+                    "outcome_partitions_unwitnessed": is_impl
                     and obl.status == "verified"
-                    and len(obl.cbmc.mutations) == 0,
+                    and len(obl.cbmc.witnesses) == 0,
                 }
             )
 
         if obl.isabelle is not None:
+            g_ids = list(obl.isabelle.grounding)
             formal_anchors.append(
                 {
                     "id": obl.id,
@@ -206,6 +185,9 @@ def build_audit_report(
                     "theory": obl.isabelle.theory,
                     "theorem": obl.isabelle.theorem,
                     "contract_predicate": obl.isabelle.contract_predicate,
+                    "grounding": g_ids,
+                    "grounding_details": {gid: attestation_by_id.get(gid, "unknown") for gid in g_ids},
+                    "grounding_status": _compute_grounding_status(g_ids, attestation_by_id),
                 }
             )
 
@@ -237,6 +219,7 @@ def build_audit_report(
     return {
         "project_id": project.project_id,
         "profile": governed["profile"],
+        "trusted_sessions": list(project.trusted_sessions),
         "governed_sha256": governed_sha256,
         "bundle_supplied": attested_bundle is not None,
         "summary_counts": counts_by_tier_status,
@@ -269,6 +252,11 @@ def format_audit_markdown(report: dict[str, Any]) -> str:
             else " _(working tree; supply `--bundle` after `faf release` to attest)_"
         ),
     ]
+    if report.get("trusted_sessions"):
+        lines.append(
+            f"- Trusted Isabelle2025-2 external sessions: {', '.join(report['trusted_sessions'])}"
+        )
+
     diff = report.get("governed_diff")
     if isinstance(diff, dict):
         status = "CHANGED" if diff["changed"] else "UNCHANGED"
@@ -276,7 +264,11 @@ def format_audit_markdown(report: dict[str, Any]) -> str:
             f"- Diff vs `{diff['previous_governed_sha256'][:16]}...`: **{status}**"
         )
         if diff["changed"]:
-            for key in ("added_governed_files", "removed_governed_files", "modified_governed_files"):
+            for key in (
+                "added_governed_files",
+                "removed_governed_files",
+                "modified_governed_files",
+            ):
                 if diff[key]:
                     lines.append(f"  - {key}: {', '.join(diff[key])}")
 
@@ -287,9 +279,11 @@ def format_audit_markdown(report: dict[str, Any]) -> str:
         lines.append(
             f"- `{mod['module']}` (deps: {deps}) -> contracts: {contracts} | Isabelle exports: {len(mod['exports'])}"
         )
+        if mod.get("bridge_note"):
+            lines.append(f"  - C <-> Isabelle2025-2 bridge: {mod['bridge_note']}")
 
     if report["cbmc_obligations"]:
-        lines.append("\n## CBMC Obligations (Implementation Simulation & Spec Invariants)")
+        lines.append("\n## CBMC Obligations (Contract Simulation & Spec Invariants)")
         for item in report["cbmc_obligations"]:
             att_tag = item["attestation"].upper()
             target_desc = (
@@ -297,8 +291,13 @@ def format_audit_markdown(report: dict[str, Any]) -> str:
                 if item["sources"]
                 else f"pure spec ({', '.join(item['contract_headers']) or item['harness']})"
             )
+            anchor_note = (
+                f" [anchored: `{item['contract_header']}`]"
+                if item.get("contract_header")
+                else " [unanchored: harness governed]"
+            )
             lines.append(
-                f"- `{item['id']}` [goal={item['status']} | {att_tag} | {item['mode']}] `{item['entry']}` on {target_desc}"
+                f"- `{item['id']}` [goal={item['status']} | {att_tag} | {item['mode']}] `{item['entry']}` on {target_desc}{anchor_note}"
             )
             chk_note = (
                 f" | DISABLED CHECKS: {', '.join(item['disabled_checks'])}"
@@ -309,25 +308,26 @@ def format_audit_markdown(report: dict[str, Any]) -> str:
                 f"  - unwind={item['unwind']}{chk_note} | contract_stubs({len(item['contract_stubs'])}): {', '.join(item['contract_stubs']) or 'none'} | adhoc_stubs({len(item['adhoc_stubs'])}): {', '.join(item['adhoc_stubs']) or 'none'}"
             )
             if item["mode"] == "impl-c":
-                mut_note = (
-                    ", ".join(item["mutations"])
-                    if item["mutations"]
-                    else "NONE [notice: fault sensitivity unprobed]"
+                wit_note = (
+                    ", ".join(item["witnesses"])
+                    if item["witnesses"]
+                    else "NONE [notice: outcome partitions unwitnessed]"
                 )
                 lines.append(
-                    f"  - contracts: {', '.join(item['contract_headers']) or 'none'} | shims: {', '.join(item['shim_headers']) or 'none'} | mutations: {mut_note}"
+                    f"  - contracts: {', '.join(item['contract_headers']) or 'none'} | shims: {', '.join(item['shim_headers']) or 'none'} | witnesses: {wit_note}"
                 )
             else:
                 lines.append(
                     f"  - contracts: {', '.join(item['contract_headers']) or 'none'} | shims: {', '.join(item['shim_headers']) or 'none'}"
                 )
             for assume in item["assumptions"]:
+                guard_tag = f" ({assume['stub_guard']})" if assume.get("stub_guard") else ""
                 lines.append(
-                    f"  - assume `{assume['file']}:{assume['line']}`: `{assume['expression']}`"
+                    f"  - assume `{assume['file']}:{assume['line']}`{guard_tag}: `{assume['expression']}`"
                 )
 
     if report["formal_obligations"]:
-        lines.append("\n## Formal Proof Anchors")
+        lines.append("\n## Formal Proof Anchors (Isabelle2025-2)")
         for item in report["formal_obligations"]:
             att_tag = item["attestation"].upper()
             pred = (
@@ -335,8 +335,15 @@ def format_audit_markdown(report: dict[str, Any]) -> str:
                 if item["contract_predicate"]
                 else " (in governed contract)"
             )
+            if item["grounding"]:
+                g_pairs = ", ".join(
+                    f"{gid}={st.upper()}" for gid, st in sorted(item["grounding_details"].items())
+                )
+                g_note = f" | C-grounding={item['grounding_status'].upper()} [{g_pairs}]"
+            else:
+                g_note = " | C-grounding=ABSTRACT"
             lines.append(
-                f"- `{item['id']}` [goal={item['status']} | {att_tag}] `{item['session']}.{item['theory']}.{item['theorem']}`{pred}"
+                f"- `{item['id']}` [goal={item['status']} | {att_tag}{g_note}] `{item['session']}.{item['theory']}.{item['theorem']}`{pred}"
             )
 
     if report["open_obligations"]:

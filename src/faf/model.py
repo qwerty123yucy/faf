@@ -1,4 +1,4 @@
-"""Unified typed domain model, C & Isabelle contract sealing checks, and governed-boundary projection."""
+"""Unified typed domain model, single-source C & Isabelle2025-2 contract sealing, and tightened governed-boundary projection."""
 
 from __future__ import annotations
 
@@ -8,6 +8,9 @@ from typing import Any
 
 from . import SCHEMA_VERSION, VERSION
 from .c_syntax import (
+    active_stub_guards,
+    extract_c_assumptions,
+    extract_inline_function_names,
     find_calls_in_harness_assertions,
     parse_c_includes,
     validate_c_contract_header,
@@ -34,10 +37,8 @@ from .schema import (
     check_schema,
     integer,
     load_toml,
-    optional_array,
     optional_table,
     optional_text,
-    raw_text,
     string_list,
     table,
     text,
@@ -76,6 +77,7 @@ class ModuleSpec:
     private_patterns: tuple[str, ...]
     private_files: tuple[str, ...]
     dependencies: tuple[str, ...]
+    bridge_note: str | None = None
 
 
 @dataclass(frozen=True)
@@ -84,22 +86,6 @@ class IntentSpec:
     source: str
     boundary: str | None
     repositories: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class MutationSpec:
-    id: str
-    target: str
-    replace: str
-    with_text: str
-
-    def as_dict(self) -> dict[str, str]:
-        return {
-            "id": self.id,
-            "target": self.target,
-            "replace": self.replace,
-            "with": self.with_text,
-        }
 
 
 @dataclass(frozen=True)
@@ -112,7 +98,8 @@ class CbmcSpec:
     unwind: int
     stubs: tuple[str, ...]
     disable_checks: tuple[str, ...]
-    mutations: tuple[MutationSpec, ...]
+    contract_header: str | None
+    witnesses: tuple[str, ...]
 
     def as_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -123,8 +110,10 @@ class CbmcSpec:
             "defines": list(self.defines),
             "unwind": self.unwind,
             "stubs": list(self.stubs),
-            "mutations": [m.as_dict() for m in self.mutations],
+            "witnesses": list(self.witnesses),
         }
+        if self.contract_header is not None:
+            result["contract_header"] = self.contract_header
         if self.disable_checks:
             result["disable_checks"] = list(self.disable_checks)
         return result
@@ -137,6 +126,7 @@ class IsabelleSpec:
     theory: str
     theorem: str
     contract_predicate: str | None
+    grounding: tuple[str, ...]
 
     def as_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -147,6 +137,8 @@ class IsabelleSpec:
         }
         if self.contract_predicate is not None:
             result["contract_predicate"] = self.contract_predicate
+        if self.grounding:
+            result["grounding"] = list(self.grounding)
         return result
 
 
@@ -239,30 +231,29 @@ def load_project_slots(project_root: Path, problems: Problems) -> dict[str, dict
 
 
 class AssuranceProject:
-    """Loaded and validated FAF 8 project against resolved repository roots."""
+    """Loaded and validated FAF project against resolved repository roots."""
 
     def __init__(
         self,
         root: Path,
         repo_roots: dict[str, Path],
-        *,
-        check_mutation_snippets: bool = True,
     ):
         self.root = root.resolve()
         self.repo_roots = {k: v.resolve() for k, v in repo_roots.items()}
-        self._check_mutation_snippets = check_mutation_snippets
         self.problems = Problems()
         self.project_id = ""
         self.profile: ProfileSpec | None = None
+        self.trusted_sessions: tuple[str, ...] = ()
         self.repositories: dict[str, RepoSlot] = {}
         self.modules: dict[str, ModuleSpec] = {}
         self.theories: dict[str, TheoryInfo] = {}
-        self.theory_owner: dict[str, tuple[str, str]] = {}  # name -> (module_id, "contract"|"private")
-        self.c_file_owner: dict[str, tuple[str, str]] = {}  # ref -> (module_id, "contract"|"private")
+        self.theory_owner: dict[str, tuple[str, str]] = {}
+        self.c_file_owner: dict[str, tuple[str, str]] = {}
         self._c_contract_includes: dict[str, tuple[str, ...]] = {}
+        self._pure_contract_inlines: set[str] = set()
         self.intents: dict[str, IntentSpec] = {}
         self.obligations: dict[str, ObligationSpec] = {}
-        self.tracked_files: set[str] = set()  # repo:relposix
+        self.tracked_files: set[str] = set()
 
         self._load_project()
         self._load_modules()
@@ -353,13 +344,27 @@ class AssuranceProject:
         doc = load_toml(path, self.problems, "project")
         unknown(
             doc,
-            {"schema_version", "id", "profile", "repositories", "modules", "obligations"},
+            {
+                "schema_version",
+                "id",
+                "profile",
+                "repositories",
+                "modules",
+                "obligations",
+                "trusted_sessions",
+            },
             "project",
             self.problems,
         )
         check_schema(doc, "project", self.problems)
         self.project_id = text(doc, "id", "project", self.problems)
         check_id(self.project_id, "project.id", self.problems)
+
+        tsessions = string_list(doc, "trusted_sessions", "project", self.problems, optional=True)
+        for sess in tsessions:
+            if not ISABELLE_NAME.fullmatch(sess):
+                self.problems.error(f"project.trusted_sessions contains invalid session name: {sess}")
+        self.trusted_sessions = tuple(sorted(set(tsessions)))
 
         slots = load_project_slots(self.root, self.problems)
         for ident, info in slots.items():
@@ -399,6 +404,7 @@ class AssuranceProject:
         if visibility == "contract":
             inc_list = validate_c_contract_header(path, ref, self.problems)
             self._c_contract_includes[ref] = tuple(inc_list)
+            self._pure_contract_inlines |= extract_inline_function_names(path)
 
     def _load_modules(self) -> None:
         path = self._manifest_file(self._modules_manifest, "project.modules")
@@ -416,7 +422,7 @@ class AssuranceProject:
                 continue
             unknown(
                 item,
-                {"id", "contracts", "exports", "private", "dependencies"},
+                {"id", "contracts", "exports", "private", "dependencies", "bridge_note"},
                 label,
                 self.problems,
             )
@@ -426,25 +432,36 @@ class AssuranceProject:
             exports = string_list(item, "exports", label, self.problems, optional=True)
             private_patterns = string_list(item, "private", label, self.problems, optional=True)
             deps = string_list(item, "dependencies", label, self.problems, optional=True)
+            bridge_note = optional_text(item, "bridge_note", label, self.problems)
 
             for exp in exports:
                 if not QUALIFIED_FACT.fullmatch(exp):
                     self.problems.error(f"{label}.exports entry must be 'Theory.fact': {exp}")
 
             contract_refs: list[str] = []
+            has_c_contract = False
+            has_isa_contract = False
             for cref in contracts:
                 if not cref.endswith((".thy", ".h")):
                     self.problems.error(
-                        f"{label}.contracts must reference pure C contract (.h) or Isabelle (.thy) files: {cref}"
+                        f"{label}.contracts must reference C contract (.h) or Isabelle2025-2 (.thy) files: {cref}"
                     )
                     continue
                 cpath = self.resolve_ref(cref, f"{label}.contracts")
                 if cpath is not None:
                     contract_refs.append(cref)
                     if cref.endswith(".thy"):
+                        has_isa_contract = True
                         self._register_theory(ident, "contract", cref, cpath)
                     else:
+                        has_c_contract = True
                         self._register_c_module_file(ident, "contract", cref, cpath)
+
+            if has_c_contract and has_isa_contract and not bridge_note:
+                self.problems.error(
+                    f"module '{ident}' declares both C (.h) and Isabelle (.thy) contracts without a 'bridge_note' "
+                    f"[fix: add bridge_note = \"...\" on module '{ident}' in modules.toml to document the C <-> Isabelle2025-2 projection]"
+                )
 
             private_refs: list[str] = []
             contract_set = set(contract_refs)
@@ -475,7 +492,22 @@ class AssuranceProject:
                     private_patterns=tuple(private_patterns),
                     private_files=tuple(sorted(private_refs)),
                     dependencies=tuple(deps),
+                    bridge_note=bridge_note,
                 )
+
+        # Second pass on C contract headers: reject nested side-effecting calls inside assertions
+        for cref, (owner, vis) in sorted(self.c_file_owner.items()):
+            if vis == "contract" and cref.endswith(".h"):
+                cpath = self.resolve_ref(cref, "contract header", must_exist=False, track=False)
+                if cpath is not None and cpath.is_file():
+                    for lineno, fn_name, callee, raw_cond in find_calls_in_harness_assertions(
+                        cpath,
+                        allowed_pure_callees=self._pure_contract_inlines,
+                    ):
+                        self.problems.error(
+                            f"{cref}:{lineno}: contract function '{fn_name}' calls non-pure function '{callee}(...)' "
+                            f"inside assertion '{raw_cond}' [fix: assign return values to local variables first]"
+                        )
 
         self._validate_module_graph_and_sealing()
 
@@ -541,7 +573,6 @@ class AssuranceProject:
                         )
 
     def _validate_module_graph_and_sealing(self) -> None:
-        # 1. Dependency existence, self-dependency, and cycle check
         for ident, mod in self.modules.items():
             for dep in mod.dependencies:
                 if dep not in self.modules:
@@ -585,8 +616,8 @@ class AssuranceProject:
         for mid in self.modules:
             visit(mid, [])
 
-        # 2. Enforce Isabelle Contract Sealing & Lexical Encapsulation
         known_names = set(self.theories)
+        trusted_ext = set(self.trusted_sessions)
         for thy_name, info in self.theories.items():
             consumer_mod, consumer_vis = self.theory_owner[thy_name]
             allowed_deps = set(self.modules[consumer_mod].dependencies)
@@ -594,10 +625,10 @@ class AssuranceProject:
             for raw_imp in info.raw_imports:
                 local_matches = resolve_local_import(raw_imp, known_names)
                 if not local_matches:
-                    if not is_base_isabelle_import(raw_imp):
+                    if not is_base_isabelle_import(raw_imp, trusted_ext):
                         self.problems.error(
                             f"theory {thy_name} imports unpermitted external theory '{raw_imp}' "
-                            f"(only base HOL/Main or declared local theories are allowed)"
+                            f"(only HOL/HOL-*, declared trusted_sessions, or local theories are allowed)"
                         )
                     continue
                 imp_name = local_matches[0]
@@ -639,7 +670,6 @@ class AssuranceProject:
                                 f"[fix: prove via '{provider_mod}' exported lemmas in modules.toml]"
                             )
 
-        # 3. Enforce C Contract Header Sealing
         for cref, inc_list in self._c_contract_includes.items():
             c_mod, c_vis = self.c_file_owner[cref]
             self._check_c_includes_against_module(cref, c_mod, c_vis, list(inc_list))
@@ -792,6 +822,36 @@ class AssuranceProject:
                     isabelle=isa_spec,
                 )
 
+        # Cross-validate Isabelle grounding links and C <-> HOL bridge_note symmetry
+        for oid, obl in self.obligations.items():
+            if obl.isabelle is not None:
+                grounded_modules: list[str] = []
+                for gid in obl.isabelle.grounding:
+                    target = self.obligations.get(gid)
+                    if target is None:
+                        self.problems.error(
+                            f"obligation '{oid}' grounding references unknown obligation '{gid}'"
+                        )
+                    elif target.tier != "bounded-c":
+                        self.problems.error(
+                            f"obligation '{oid}' grounding '{gid}' must be a 'bounded-c' obligation"
+                        )
+                    else:
+                        grounded_modules.append(target.module)
+                if obl.isabelle.grounding:
+                    own_mod = self.modules.get(obl.module)
+                    has_bridge = bool(own_mod and own_mod.bridge_note) or any(
+                        bool(self.modules.get(gm) and self.modules[gm].bridge_note)
+                        for gm in grounded_modules
+                    )
+                    if not has_bridge:
+                        self.problems.error(
+                            f"obligation '{oid}' grounds Isabelle proof on bounded-c obligation(s) "
+                            f"{list(obl.isabelle.grounding)} without a 'bridge_note' on module '{obl.module}' "
+                            f"or any grounded C module [fix: add bridge_note = \"...\" to module '{obl.module}' "
+                            f"in modules.toml documenting C <-> HOL bit-width, overflow, and concurrency assumptions]"
+                        )
+
     def _parse_cbmc_spec(
         self, doc: dict[str, Any], label: str, intent_ids: list[str], module_id: str
     ) -> CbmcSpec:
@@ -806,7 +866,8 @@ class AssuranceProject:
                 "unwind",
                 "stubs",
                 "disable_checks",
-                "mutations",
+                "contract_header",
+                "witnesses",
             },
             label,
             self.problems,
@@ -821,6 +882,23 @@ class AssuranceProject:
         if entry and not C_IDENTIFIER.fullmatch(entry):
             self.problems.error(f"{label}.entry is not a valid C identifier: {entry}")
 
+        contract_hdr = optional_text(doc, "contract_header", label, self.problems)
+        if contract_hdr is not None:
+            if not contract_hdr.endswith(".h"):
+                self.problems.error(f"{label}.contract_header must be a .h file: {contract_hdr}")
+            elif self.c_file_owner.get(contract_hdr) != (module_id, "contract"):
+                self.problems.error(
+                    f"{label}.contract_header '{contract_hdr}' must belong to module '{module_id}' contracts in modules.toml"
+                )
+
+        witnesses = string_list(doc, "witnesses", label, self.problems, optional=True)
+        seen_w: set[str] = set()
+        for w in witnesses:
+            check_id(w, f"{label}.witnesses", self.problems, lower=True)
+            if w in seen_w:
+                self.problems.error(f"duplicate witness id in {label}: {w}")
+            seen_w.add(w)
+
         stubs = string_list(doc, "stubs", label, self.problems, optional=True)
         for stub in stubs:
             if not C_IDENTIFIER.fullmatch(stub):
@@ -829,12 +907,17 @@ class AssuranceProject:
         if harness_path is not None and harness_path.is_file():
             try:
                 self._check_c_includes_against_module(
-                    harness, module_id, "private", parse_c_includes(harness_path.read_text(encoding="utf-8"))
+                    harness,
+                    module_id,
+                    "private",
+                    parse_c_includes(harness_path.read_text(encoding="utf-8")),
                 )
             except OSError:
                 pass
             for lineno, fn_name, callee, raw_cond in find_calls_in_harness_assertions(
-                harness_path, set(stubs)
+                harness_path,
+                set(stubs),
+                allowed_pure_callees=self._pure_contract_inlines,
             ):
                 self.problems.error(
                     f"{harness}:{lineno}: function '{fn_name}' calls function '{callee}(...)' directly inside "
@@ -882,41 +965,6 @@ class AssuranceProject:
                     f"{label}.disable_checks unknown check '{chk}'; allowed: {list(CBMC_CHECKS)}"
                 )
 
-        mutations: list[MutationSpec] = []
-        mut_ids: set[str] = set()
-        for idx, mdoc in enumerate(optional_array(doc, "mutations", label, self.problems), 1):
-            mlabel = f"{label}.mutations[{idx}]"
-            if not isinstance(mdoc, dict):
-                self.problems.error(f"{mlabel} must be a table")
-                continue
-            unknown(mdoc, {"id", "target", "replace", "with"}, mlabel, self.problems)
-            mid = text(mdoc, "id", mlabel, self.problems)
-            check_id(mid, f"{mlabel}.id", self.problems, lower=True)
-            if mid in mut_ids:
-                self.problems.error(f"duplicate mutation id in {label}: {mid}")
-            mut_ids.add(mid)
-            mtarget = text(mdoc, "target", mlabel, self.problems)
-            if mtarget not in sources:
-                self.problems.error(f"{mlabel}.target must be one of {label}.sources: {mtarget}")
-            mreplace = raw_text(mdoc, "replace", mlabel, self.problems, allow_empty=False)
-            mwith = raw_text(mdoc, "with", mlabel, self.problems, allow_empty=True)
-            if mreplace and mreplace == mwith:
-                self.problems.error(f"{mlabel}.with must differ from replace")
-            target_path = self.resolve_ref(mtarget, f"{mlabel}.target", track=False) if mtarget else None
-            if self._check_mutation_snippets and target_path is not None and mreplace:
-                try:
-                    src_text = target_path.read_text(encoding="utf-8")
-                    count = src_text.count(mreplace)
-                    if count != 1:
-                        self.problems.error(
-                            f"{mlabel}.replace matched {count} times in {mtarget} (must match exactly once)"
-                        )
-                except OSError as exc:
-                    self.problems.error(f"cannot read {mtarget} for mutation check: {exc}")
-            if mid:
-                mutations.append(
-                    MutationSpec(id=mid, target=mtarget, replace=mreplace, with_text=mwith)
-                )
         return CbmcSpec(
             harness=harness,
             entry=entry,
@@ -926,7 +974,8 @@ class AssuranceProject:
             unwind=unwind,
             stubs=tuple(sorted(stubs)),
             disable_checks=tuple(sorted(disable_checks)),
-            mutations=tuple(mutations),
+            contract_header=contract_hdr,
+            witnesses=tuple(witnesses),
         )
 
     def _parse_isabelle_spec(
@@ -934,7 +983,7 @@ class AssuranceProject:
     ) -> IsabelleSpec:
         unknown(
             doc,
-            {"session_root", "session", "theory", "theorem", "contract_predicate"},
+            {"session_root", "session", "theory", "theorem", "contract_predicate", "grounding"},
             label,
             self.problems,
         )
@@ -943,16 +992,29 @@ class AssuranceProject:
         theory = text(doc, "theory", label, self.problems)
         theorem = text(doc, "theorem", label, self.problems)
         contract_pred = optional_text(doc, "contract_predicate", label, self.problems)
+        grounding = string_list(doc, "grounding", label, self.problems, optional=True)
+        for gid in grounding:
+            check_id(gid, f"{label}.grounding", self.problems)
 
         if session and not ISABELLE_NAME.fullmatch(session):
             self.problems.error(f"{label}.session is not a valid Isabelle name: {session}")
         if session_root:
-            root_dir = self.resolve_ref(session_root, f"{label}.session_root", expect_dir=True, track=False)
+            root_dir = self.resolve_ref(
+                session_root, f"{label}.session_root", expect_dir=True, track=False
+            )
             if root_dir is not None:
                 root_ref = f"{session_root}/ROOT"
-                root_file = self.resolve_ref(root_ref, f"{label}.session_root/ROOT", must_exist=True, track=True)
+                root_file = self.resolve_ref(
+                    root_ref, f"{label}.session_root/ROOT", must_exist=True, track=True
+                )
                 if root_file is not None and session:
-                    validate_isabelle_root(root_file, session, root_ref, self.problems)
+                    validate_isabelle_root(
+                        root_file,
+                        session,
+                        root_ref,
+                        self.problems,
+                        trusted_sessions=set(self.trusted_sessions),
+                    )
 
         if theory not in self.theories:
             self.problems.error(f"{label}.theory '{theory}' is not declared in modules.toml")
@@ -974,7 +1036,10 @@ class AssuranceProject:
                 )
             else:
                 pred_thy, pred_name = contract_pred.split(".", 1)
-                if pred_thy not in self.theories or self.theory_owner.get(pred_thy) != (module_id, "contract"):
+                if pred_thy not in self.theories or self.theory_owner.get(pred_thy) != (
+                    module_id,
+                    "contract",
+                ):
                     self.problems.error(
                         f"{label}.contract_predicate '{contract_pred}' must reside in a governed contract theory of module '{module_id}'"
                     )
@@ -989,10 +1054,10 @@ class AssuranceProject:
             theory=theory,
             theorem=theorem,
             contract_predicate=contract_pred,
+            grounding=tuple(sorted(set(grounding))),
         )
 
     def _check_local_theory_closure(self) -> None:
-        """Ensure no local .thy file in bound repositories is imported undeclared."""
         discovered: dict[str, Path] = {}
         proof_root = self.repo_roots.get("proof")
         if proof_root and proof_root.is_dir():
@@ -1019,7 +1084,6 @@ class AssuranceProject:
                     )
 
     def _check_local_c_header_closure(self) -> None:
-        """Ensure every .h under proof: either belongs to a module (contracts/private) or lives under proof:c_shims/."""
         proof_root = self.repo_roots.get("proof")
         if not proof_root or not proof_root.is_dir():
             return
@@ -1029,7 +1093,6 @@ class AssuranceProject:
             rel = path.resolve().relative_to(proof_root).as_posix()
             ref = f"proof:{rel}"
             if rel.startswith("c_shims/"):
-                # Hardware shims must never include any module's private header
                 try:
                     incs = parse_c_includes(path.read_text(encoding="utf-8"))
                 except OSError:
@@ -1078,7 +1141,6 @@ class AssuranceProject:
         }
 
     def modules_runtime_model(self) -> list[dict[str, Any]]:
-        """Compact module ownership metadata passed to CBMC and Isabelle adapters."""
         out: list[dict[str, Any]] = []
         for mid in sorted(self.modules):
             mod = self.modules[mid]
@@ -1088,6 +1150,7 @@ class AssuranceProject:
                     "contracts": list(mod.contracts),
                     "exports": list(mod.exports),
                     "dependencies": list(mod.dependencies),
+                    "bridge_note": mod.bridge_note,
                     "c_files": [
                         {"ref": ref, "visibility": vis}
                         for ref, (owner, vis) in sorted(self.c_file_owner.items())
@@ -1098,6 +1161,7 @@ class AssuranceProject:
                             "name": t,
                             "ref": self.theories[t].ref,
                             "visibility": self.theory_owner[t][1],
+                            "definitions": sorted(self.theories[t].definitional_names),
                         }
                         for t in sorted(self.theories)
                         if self.theory_owner[t][0] == mid
@@ -1106,10 +1170,77 @@ class AssuranceProject:
             )
         return out
 
-    def governed_projection(self) -> dict[str, Any]:
-        """Construct the exact governed boundary object (intents + public contracts + C harnesses/shims)."""
-        governed_files: dict[str, str] = {}
+    def collect_cbmc_static_footprint(self, obl: ObligationSpec) -> dict[str, Any]:
+        """Collect reachable contract headers, shim headers, and active assumptions for a CBMC obligation."""
+        assert obl.cbmc is not None
         contract_c_set = self.all_contract_c_headers()
+        active_guards = active_stub_guards(obl.cbmc.defines)
+
+        hpath = self.resolve_ref(obl.cbmc.harness, "harness", must_exist=False, track=False)
+        assumptions: list[dict[str, Any]] = []
+        visited_contracts: set[str] = set()
+        queue: list[Path] = []
+        if hpath is not None and hpath.is_file():
+            assumptions.extend(extract_c_assumptions(hpath, obl.cbmc.harness))
+            queue.append(hpath)
+        if obl.cbmc.contract_header:
+            visited_contracts.add(obl.cbmc.contract_header)
+            cp = self.resolve_ref(
+                obl.cbmc.contract_header, "contract_header", must_exist=False, track=False
+            )
+            if cp is not None and cp.is_file():
+                queue.append(cp)
+
+        while queue:
+            cur = queue.pop()
+            try:
+                incs = parse_c_includes(cur.read_text(encoding="utf-8"))
+            except OSError:
+                continue
+            for inc in incs:
+                for ref, _, vis in self._resolve_c_include_owner(inc):
+                    if vis == "contract" and ref not in visited_contracts:
+                        visited_contracts.add(ref)
+                        p = self.resolve_ref(ref, "contract header", must_exist=False, track=False)
+                        if p is not None and p.is_file():
+                            queue.append(p)
+
+        contract_headers = sorted(visited_contracts)
+        if active_guards:
+            for cref in contract_headers:
+                cp = self.resolve_ref(cref, "contract header", must_exist=False, track=False)
+                if cp is not None and cp.is_file():
+                    assumptions.extend(
+                        extract_c_assumptions(cp, cref, only_stub_guards=active_guards)
+                    )
+
+        shim_headers: list[str] = []
+        for inc in obl.cbmc.includes:
+            if inc.startswith("proof:"):
+                inc_dir = self.resolve_ref(inc, "shim dir", expect_dir=True, track=False)
+                if inc_dir is not None:
+                    for hdr in sorted(inc_dir.rglob("*.h")):
+                        if hdr.is_file() and not hdr.is_symlink():
+                            href = self.ref_for_path(hdr)
+                            if href and href not in contract_c_set and href not in self.c_file_owner:
+                                shim_headers.append(href)
+                                assumptions.extend(extract_c_assumptions(hdr, href))
+
+        return {
+            "contract_headers": contract_headers,
+            "shim_headers": sorted(set(shim_headers)),
+            "assumptions": assumptions,
+        }
+
+    def governed_projection(self) -> dict[str, Any]:
+        """Construct the minimal governed boundary (intents + contracts + bridges + explicit compromises).
+
+        Excludes mechanical derived details:
+        - Private Isabelle theories (when anchored to contract_predicate)
+        - CBMC harness implementation & loop unwind bounds (when anchored to contract_header;
+          assumptions, stubs, defines, disable_checks, witnesses, and shims remain governed).
+        """
+        governed_files: dict[str, str] = {}
 
         def record_file(ref: str | None) -> str | None:
             if not ref:
@@ -1143,14 +1274,15 @@ class AssuranceProject:
             mod = self.modules[mid]
             for cref in mod.contracts:
                 record_file(cref)
-            contracts_out.append(
-                {
-                    "module": mod.id,
-                    "contracts": list(mod.contracts),
-                    "exports": list(mod.exports),
-                    "dependencies": list(mod.dependencies),
-                }
-            )
+            mod_item: dict[str, Any] = {
+                "module": mod.id,
+                "contracts": list(mod.contracts),
+                "exports": list(mod.exports),
+                "dependencies": list(mod.dependencies),
+            }
+            if mod.bridge_note is not None:
+                mod_item["bridge_note"] = mod.bridge_note
+            contracts_out.append(mod_item)
 
         obligations_out = []
         for oid in sorted(self.obligations):
@@ -1164,25 +1296,35 @@ class AssuranceProject:
                 "adapter": obl.adapter,
             }
             if obl.cbmc is not None:
-                record_file(obl.cbmc.harness)
-                shims: list[str] = []
-                for inc in obl.cbmc.includes:
-                    if inc.startswith("proof:"):
-                        inc_dir = self.resolve_ref(inc, "shim dir", expect_dir=True, track=False)
-                        if inc_dir is not None:
-                            for hdr in sorted(inc_dir.rglob("*.h")):
-                                if hdr.is_file() and not hdr.is_symlink():
-                                    href = self.ref_for_path(hdr)
-                                    if href:
-                                        record_file(href)
-                                        if href not in contract_c_set:
-                                            shims.append(href)
-                entry["cbmc"] = {
-                    **obl.cbmc.as_dict(),
-                    "shim_headers": shims,
+                fp = self.collect_cbmc_static_footprint(obl)
+                for sh in fp["shim_headers"]:
+                    record_file(sh)
+                if obl.cbmc.contract_header is None:
+                    record_file(obl.cbmc.harness)
+                cbmc_gov: dict[str, Any] = {
+                    "sources": list(obl.cbmc.sources),
+                    "defines": list(obl.cbmc.defines),
+                    "stubs": list(obl.cbmc.stubs),
+                    "witnesses": list(obl.cbmc.witnesses),
+                    "shim_headers": fp["shim_headers"],
+                    "assumptions": [
+                        {"file": a["file"], "expression": a["expression"]}
+                        for a in fp["assumptions"]
+                    ],
                 }
+                if obl.cbmc.contract_header is not None:
+                    cbmc_gov["contract_header"] = obl.cbmc.contract_header
+                else:
+                    cbmc_gov["harness"] = obl.cbmc.harness
+                    cbmc_gov["entry"] = obl.cbmc.entry
+                if obl.cbmc.disable_checks:
+                    cbmc_gov["disable_checks"] = list(obl.cbmc.disable_checks)
+                entry["cbmc"] = cbmc_gov
             if obl.isabelle is not None:
-                if obl.isabelle.contract_predicate is None and obl.isabelle.theory in self.theories:
+                if (
+                    obl.isabelle.contract_predicate is None
+                    and obl.isabelle.theory in self.theories
+                ):
                     record_file(self.theories[obl.isabelle.theory].ref)
                 entry["isabelle"] = obl.isabelle.as_dict()
             if obl.status == "open":
@@ -1190,7 +1332,7 @@ class AssuranceProject:
                 entry["reason"] = obl.reason
             obligations_out.append(entry)
 
-        return {
+        gov: dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
             "project_id": self.project_id,
             "profile": {
@@ -1203,6 +1345,9 @@ class AssuranceProject:
             "obligations": obligations_out,
             "files": {k: governed_files[k] for k in sorted(governed_files)},
         }
+        if self.trusted_sessions:
+            gov["trusted_sessions"] = list(self.trusted_sessions)
+        return gov
 
     def build_contract_payload(
         self,
@@ -1266,6 +1411,8 @@ class AssuranceProject:
                 "dependencies": list(mod.dependencies),
                 "theories": theories_out,
             }
+            if mod.bridge_note is not None:
+                mod_entry["bridge_note"] = mod.bridge_note
             if c_files_out:
                 mod_entry["c_files"] = c_files_out
             modules_out.append(mod_entry)

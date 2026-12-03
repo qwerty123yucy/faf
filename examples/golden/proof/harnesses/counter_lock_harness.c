@@ -1,9 +1,7 @@
+#define FAF_PRIV_COUNTER_LOCK 1
 #include <assert.h>
 #include <stdint.h>
-#include "counter_lock.h"
-
-extern uint32_t nondet_u32(void);
-void __CPROVER_assume(_Bool cond);
+#include "lock_contract.h"
 
 static uint32_t g_current_vcpu;
 static int g_spin_held;
@@ -23,35 +21,24 @@ void platform_spin_release(void) {
 }
 
 void verify_counter_lock(void) {
-    struct counter_lock lk;
-    lk.owner = nondet_u32();
-    lk.depth = nondet_u32();
-    g_current_vcpu = nondet_u32();
+    struct counter_lock lk = {nondet_faf_u32(), nondet_faf_u32()};
+    g_current_vcpu = nondet_faf_u32();
     g_spin_held = 0;
 
-    __CPROVER_assume((lk.depth == 0) == (lk.owner == 0));
-    __CPROVER_assume(g_current_vcpu >= 1);
-
-    uint32_t old_owner = lk.owner;
-    uint32_t old_depth = lk.depth;
+    lock_spec_state_t pre = lock_spec_read(&lk);
+    FAF_ASSUME(lock_spec_inv(pre));
+    FAF_ASSUME(g_current_vcpu >= 1U);
 
     int acq_rc = counter_lock_try_acquire(&lk);
-    assert(g_spin_held == 0);
-    assert((lk.depth == 0) == (lk.owner == 0));
+    FAF_CHECK("spin_balanced_after_acquire", g_spin_held == 0);
+    lock_spec_state_t mid = lock_spec_read(&lk);
+    lock_contract_check_try_acquire(pre, g_current_vcpu, mid, acq_rc);
 
-    if (old_depth == 0) {
-        assert(acq_rc == 0 && lk.owner == g_current_vcpu && lk.depth == 1);
-    } else if (old_owner == g_current_vcpu && old_depth == UINT32_MAX) {
-        assert(acq_rc == -2 && lk.owner == old_owner && lk.depth == old_depth);
-    } else if (old_owner == g_current_vcpu) {
-        assert(acq_rc == 0 && lk.owner == g_current_vcpu && lk.depth == old_depth + 1);
-    } else {
-        assert(acq_rc == -1 && lk.owner == old_owner && lk.depth == old_depth);
-    }
-
-    if (acq_rc == 0 && old_depth == 0) {
-        int rel_rc = counter_lock_release(&lk);
-        assert(g_spin_held == 0);
-        assert(rel_rc == 0 && lk.owner == 0 && lk.depth == 0);
-    }
+    uint32_t rel_vcpu = nondet_faf_u32();
+    FAF_ASSUME(rel_vcpu >= 1U);
+    g_current_vcpu = rel_vcpu;
+    int rel_rc = counter_lock_release(&lk);
+    FAF_CHECK("spin_balanced_after_release", g_spin_held == 0);
+    lock_spec_state_t post = lock_spec_read(&lk);
+    lock_contract_check_release(mid, rel_vcpu, post, rel_rc);
 }

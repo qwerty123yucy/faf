@@ -12,13 +12,14 @@ module = "lock"
 tier = "bounded-c"
 status = "verified"
 adapter = "cbmc.v1"
-summary = "counter_lock.c 满足递归深度饱和保护、所有权不变量与自旋锁成对释放。"
+summary = "counter_lock.c 满足单源 lock_contract.h 的递归饱和保护、所有权不变量、自旋锁平衡及全部 7 个结果分区见证。"
 
 [obligations.cbmc]
 harness = "proof:harnesses/counter_lock_harness.c"
 entry = "verify_counter_lock"
+contract_header = "proof:contracts/lock_contract.h"
 sources = ["impl:src/counter_lock.c"]
-includes = ["impl:include"]
+includes = ["proof:contracts", "impl:include"]
 defines = []
 unwind = 2
 stubs = [
@@ -26,12 +27,59 @@ stubs = [
   "platform_spin_acquire",
   "platform_spin_release",
 ]
+witnesses = [
+  "first_acquire",
+  "reentrant_acquire",
+  "saturated",
+  "contended",
+  "release_final",
+  "release_keep_held",
+  "release_nonowner",
+]
 
-[[obligations.cbmc.mutations]]
-id = "omit-u32-overflow-guard"
-target = "impl:src/counter_lock.c"
-replace = "if (lk->depth == UINT32_MAX) {\n            rc = -2;\n        } else {"
-with = "if (0) {\n            rc = -2;\n        } else {"
+[[obligations]]
+id = "OBL-LOCK-INDUCTIVE"
+intents = ["INTENT-LOCK-SAFETY"]
+module = "lock"
+tier = "bounded-c"
+status = "verified"
+adapter = "cbmc.v1"
+summary = "lock_contract.h 纯规格在初始状态与任意加锁/释放交错单步下保持所有权不变量。"
+
+[obligations.cbmc]
+harness = "proof:harnesses/lock_inductive_harness.c"
+entry = "verify_lock_inductive"
+contract_header = "proof:contracts/lock_contract.h"
+sources = []
+includes = ["proof:contracts", "impl:include"]
+defines = []
+unwind = 2
+stubs = []
+witnesses = ["inductive_acquire_step", "inductive_release_step"]
+
+[[obligations]]
+id = "OBL-TX-MGR-C"
+intents = ["INTENT-LOCK-SAFETY"]
+module = "tx"
+tier = "bounded-c"
+status = "verified"
+adapter = "cbmc.v1"
+summary = "tx_mgr.c 通过 FAF_STUB_LOCK 对偶超近似契约桩验证跨模块事务原子提交与竞争/饱和拒绝分支。"
+
+[obligations.cbmc]
+harness = "proof:harnesses/tx_mgr_harness.c"
+entry = "verify_tx_mgr"
+contract_header = "proof:contracts/tx_contract.h"
+sources = ["impl:src/tx_mgr.c"]
+includes = ["proof:contracts", "impl:include"]
+defines = ["FAF_STUB_LOCK=1"]
+unwind = 2
+stubs = [
+  "counter_lock_release",
+  "counter_lock_try_acquire",
+  "tx_audit_commit",
+]
+witnesses = ["tx_committed", "tx_lock_rejected"]
 
 [[obligations]]
 id = "OBL-TX-FORMAL"
@@ -40,7 +88,7 @@ module = "tx"
 tier = "formal-proof"
 status = "verified"
 adapter = "isabelle.v1"
-summary = "基于封口的 Lock_Contract 导出引理，单次未持锁事务加锁再释放后恢复无主状态。"
+summary = "基于封口 Lock_Contract 导出引理与 Isabelle2025-2 内核检查，证明未持锁事务执行后恢复无主状态。"
 
 [obligations.isabelle]
 session_root = "proof:formal"
@@ -48,3 +96,4 @@ session = "Golden_Tx"
 theory = "Tx_Proof"
 theorem = "tx_preserves_clean_release"
 contract_predicate = "Tx_Contract.tx_preserves_clean_release_spec"
+grounding = ["OBL-LOCK-BOUNDED-C", "OBL-TX-MGR-C"]

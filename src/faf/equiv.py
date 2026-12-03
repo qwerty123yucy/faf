@@ -1,10 +1,4 @@
-"""Stateless C differential equivalence checker ('faf equiv') for safe dirty-code refactoring.
-
-Extracts a baseline translation unit from Git (<base>:<rel_path>), discovers all
-external-linkage functions and global variables via `cbmc --show-symbol-table`,
-renames them cleanly without corrupting header struct members or './->' field
-accesses, and verifies relational equivalence + non-vacuity across all harness functions.
-"""
+"""Stateless C differential equivalence checker ('faf equiv') for safe dirty-code refactoring."""
 
 from __future__ import annotations
 
@@ -13,12 +7,14 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from . import RESOURCES_DIR
 from .c_syntax import (
     external_defs_in_files,
+    extract_c_assumptions,
+    extract_priv_ownership_macros,
     find_calls_in_harness_assertions,
     parse_cbmc_symbol_table_text,
     rename_c_external_identifiers,
-    extract_c_assumptions,
 )
 from .cbmc_adapter import (
     _is_allowed_bodyless,
@@ -27,11 +23,11 @@ from .cbmc_adapter import (
     extract_compact_failures,
     extract_error_messages,
     parse_cbmc_json,
-    resolve_repo_ref,
 )
 from .errors import AssuranceError
 from .runner import ProcessRunner
 from .schema import C_IDENTIFIER
+from .workspace import resolve_repo_ref
 
 
 def _extract_git_blob(repo_root: Path, rev: str, rel_posix: str) -> str:
@@ -66,7 +62,6 @@ def _discover_external_symbols(
     home_dir: Path,
     timeout_seconds: int,
 ) -> list[str]:
-    """Extract all external-linkage functions AND global variables defined in c_file (~50 KB text output)."""
     cmd = [
         str(cbmc_exe),
         "--arch",
@@ -102,6 +97,7 @@ def run_c_equivalence(
     disable_checks: set[str],
     prefix: str,
     work_dir: Path,
+    pure_inlines: set[str] | None = None,
     timeout_seconds: int = 300,
     memory_mb: int | None = None,
 ) -> dict[str, Any]:
@@ -121,6 +117,8 @@ def run_c_equivalence(
         raise AssuranceError(f"working-tree source does not exist: {source_ref}")
 
     old_source_text = _extract_git_blob(repo_roots[src_repo].resolve(), base_rev, src_rel)
+    priv_macros = extract_priv_ownership_macros(new_c_path)
+    priv_prologue = "".join(f"#ifndef {m}\n#define {m} 1\n#endif\n" for m in priv_macros)
 
     work_dir.mkdir(parents=True, exist_ok=True)
     home_dir = work_dir / "home"
@@ -128,11 +126,13 @@ def run_c_equivalence(
     runner = ProcessRunner(home_dir, extra_path_dirs=[cbmc_exe.parent])
 
     raw_old_c = work_dir / f"raw_old_{new_c_path.name}"
-    raw_old_c.write_text(old_source_text, encoding="utf-8")
+    raw_old_c.write_text(priv_prologue + old_source_text, encoding="utf-8")
 
     include_dirs = [resolve_repo_ref(ref, repo_roots) for ref in include_refs]
+    if new_c_path.parent not in include_dirs:
+        include_dirs.append(new_c_path.parent)
     define_flags = [f"-D{d}" for d in defines]
-    include_flags = [f"-I{inc}" for inc in include_dirs]
+    include_flags = [f"-I{inc}" for inc in include_dirs] + [f"-I{RESOURCES_DIR.resolve()}"]
     cbmc_arch = cbmc_arch_name(arch)
     check_flags = build_cbmc_check_flags(disable_checks)
 
@@ -151,7 +151,6 @@ def run_c_equivalence(
             f"baseline '{base_rev}:{src_rel}' defines zero external symbols to compare"
         )
 
-    # Identify stub functions defined in harness (external defs in harness other than entry)
     har_sym_run = runner.run(
         [
             str(cbmc_exe),
@@ -172,7 +171,9 @@ def run_c_equivalence(
         )
         harness_stubs = har_ext - {entry}
 
-    call_violations = find_calls_in_harness_assertions(resolved_harness, harness_stubs)
+    call_violations = find_calls_in_harness_assertions(
+        resolved_harness, harness_stubs, allowed_pure_callees=pure_inlines
+    )
     if call_violations:
         lineno, fn_name, callee, raw_cond = call_violations[0]
         raise AssuranceError(
@@ -182,10 +183,9 @@ def run_c_equivalence(
 
     renamed_old_text = rename_c_external_identifiers(old_source_text, set(exported_syms), prefix)
     prefixed_old_c = work_dir / f"old_{new_c_path.name}"
-    prefixed_old_c.write_text(renamed_old_text, encoding="utf-8")
+    prefixed_old_c.write_text(priv_prologue + renamed_old_text, encoding="utf-8")
     prefixed_list = [f"{prefix}{s}" for s in exported_syms]
 
-    # Link check: reject undefined bodyless functions (e.g. typoed faf_old_* names)
     sym_cmd = [
         str(cbmc_exe),
         "--arch",
@@ -208,7 +208,10 @@ def run_c_equivalence(
             items_err = parse_cbmc_json(sym_run.stdout, "equivalence link check")
         except AssuranceError:
             pass
-        detail = extract_error_messages(items_err) or (sym_run.stderr or sym_run.stdout)[-1000:].strip()
+        detail = (
+            extract_error_messages(items_err)
+            or (sym_run.stderr or sym_run.stdout)[-1000:].strip()
+        )
         raise AssuranceError(f"CBMC equivalence link failed: {detail}")
     sym_items = parse_cbmc_json(sym_run.stdout, "equivalence link check")
     sym_funcs = [
@@ -226,6 +229,23 @@ def run_c_equivalence(
         raise AssuranceError(
             f"equivalence harness calls undefined functions without bodies: {missing_bodies} "
             f"[fix: add stubs or check baseline symbol names; available prefixed baseline symbols: {prefixed_list}]"
+        )
+
+    reachable_bodies = {str(fn["name"]) for fn in sym_funcs if fn.get("isBodyAvailable")}
+    called_old_funcs = sorted(name for name in reachable_bodies if name in set(prefixed_list))
+    called_new_funcs = sorted(name for name in reachable_bodies if name in set(exported_syms))
+    if not called_old_funcs:
+        raise AssuranceError(
+            f"equivalence harness '{resolved_harness.name}' (entry '{entry}') does not call any baseline "
+            f"'{prefix}*' function from {base_rev}:{src_rel} (available: {prefixed_list}) "
+            f"[fix: pass a differential equivalence harness that calls both '{prefix}<fn>(...)' and '<fn>(...)' "
+            "on identical symbolic inputs, not a single-version contract harness]"
+        )
+    if not called_new_funcs:
+        raise AssuranceError(
+            f"equivalence harness '{resolved_harness.name}' (entry '{entry}') does not call any working-tree "
+            f"function from {source_ref} (available: {exported_syms}) "
+            f"[fix: invoke both baseline '{prefix}<fn>(...)' and working-tree '<fn>(...)' inside '{entry}']"
         )
 
     base_verify_args = [
@@ -279,6 +299,7 @@ def run_c_equivalence(
         and res["sourceLocation"].get("file") == str(resolved_harness)
         and res["sourceLocation"].get("function") not in harness_stubs
         and ".assertion." in str(res.get("property", ""))
+        and not str(res.get("description", "")).startswith("faf_witness:")
     ]
     if all_results and not harness_assertions:
         raise AssuranceError(
@@ -286,7 +307,9 @@ def run_c_equivalence(
             "[fix: assert(rc_old == rc_new && ...) inside the entry function]"
         )
 
-    failed_results = [res for res in all_results if res.get("status") == "FAILURE"] or compact_failures
+    failed_results = (
+        [res for res in all_results if res.get("status") == "FAILURE"] or compact_failures
+    )
     if failed_results or verify_run.returncode != 0:
         first = compact_failures[0] if compact_failures else {}
         loc_str = f"{first.get('file')}:{first.get('line')}" if first else "unknown"
@@ -298,7 +321,7 @@ def run_c_equivalence(
             f"({len(failed_results)}/{len(all_results)} failed); "
             f"first failure [{first.get('property')}] at {loc_str}: {first.get('description')}"
             + (f" | counterexample: {trace_preview}" if trace_preview else "")
-            + " [fix: preserve the legacy special case in refactored C, or guard an intentional bugfix behind an explicit diff predicate for human review]"
+            + " [fix: preserve the legacy special case in refactored C, or guard an intentional bugfix behind an explicit intended_diff(...) predicate for human review]"
         )
 
     cover_cmd = [
@@ -336,7 +359,7 @@ def run_c_equivalence(
         and isinstance(g.get("sourceLocation"), dict)
         and g["sourceLocation"].get("file") == str(resolved_harness)
         and g["sourceLocation"].get("function") not in harness_stubs
-        and str(g.get("description", "")).startswith("assertion ")
+        and str(g.get("description", "")).startswith(("assertion ", "faf_check:", "faf_witness:"))
     ]
     unreachable = [
         {
@@ -350,7 +373,7 @@ def run_c_equivalence(
     ]
     if not harness_goals or unreachable:
         raise AssuranceError(
-            f"vacuous equivalence harness: unreachable assertions {unreachable} "
+            f"vacuous equivalence harness: unreachable assertions/witnesses {unreachable} "
             "[fix: ensure both normal equivalence assertions and any intended_diff/helper branches are satisfiable]"
         )
 
@@ -363,6 +386,8 @@ def run_c_equivalence(
         "entry": entry,
         "prefix": prefix,
         "renamed_symbols": [f"{s} -> {prefix}{s}" for s in exported_syms],
+        "compared_old_functions": called_old_funcs,
+        "compared_new_functions": called_new_funcs,
         "unwind": unwind,
         "disabled_checks": sorted(disable_checks),
         "properties_total": len(all_results),

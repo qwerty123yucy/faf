@@ -4,11 +4,12 @@
 
 ## 1. `assurance/project.toml`
 
-声明项目标识、目标架构 Profile 与逻辑仓库槽位（不含本地路径与运行资源参数）：
+声明项目标识、目标架构 Profile、可选受治理外部 `Isabelle2025-2` 会话与逻辑仓库槽位：
 
 ```toml
 schema_version = 1
 id = "PROJECT-ID"
+trusted_sessions = []                      # 可选，例如 ["AutoCorres2"]
 modules = "assurance/modules.toml"         # 可选，默认此路径
 obligations = "assurance/obligations.toml" # 可选，默认此路径
 
@@ -29,20 +30,24 @@ revision = "0123456789abcdef0123456789abcdef01234567" # 可选固定 commit
 
 ## 2. `assurance/modules.toml`
 
-声明架构模块、受治理的公开契约（支持纯 C `*.h` 与 Isabelle `*.thy`）、Isabelle 导出引理及模块私有文件（支持 `*.thy`、`*.h`、`*.c` 及通配符）：
+声明架构模块、单源纯 C 契约（`*.h`）与 `Isabelle2025-2` 契约（`*.thy`）、导出引理、模块私有文件及双语桥接说明：
 
 ```toml
 schema_version = 1
 
 [[modules]]
-id = "mutex"
+id = "lock"
 contracts = [
-  "proof:contracts/mutex_spec.h",
-  "proof:formal/mutex/Mutex_Contract.thy",
+  "proof:contracts/lock_contract.h",
+  "proof:formal/Lock_Contract.thy",
 ]
-exports = ["Mutex_Contract.available_mutex_lock_acquires_depth_one"]
-private = ["proof:formal/mutex/impl/*.thy"]
-dependencies = ["spinlock"]
+exports = [
+  "Lock_Contract.acquire_establishes_owner",
+  "Lock_Contract.final_release_clears_owner",
+]
+private = []
+dependencies = []
+bridge_note = "同时包含 .h 与 .thy 契约时必填，说明 C 状态/返回码到 Isabelle2025-2 的投影关系。"
 ```
 
 ## 3. `assurance/obligations.toml`
@@ -55,9 +60,12 @@ dependencies = ["spinlock"]
   - `refuted` 须填写 `reason`。
 - `[obligations.cbmc]`（`tier = "bounded-c"`）：
   - `harness`：`proof:.../*.c` 验证驱动路径。
-  - `entry`：驱动入口函数名（内部 `assert(...)` 不得直接嵌套函数调用）。
-  - `sources`：可选，被测实现 `.c` 列表；省略或设为空数组 `[]` 时作为纯契约/协议单步归纳检查运行。
-  - `includes`、`defines`、`unwind`、`stubs`：编译参数、循环展开界与显式声明的外部桩函数名。
-  - `disable_checks`：可选，允许按需关闭 `bounds | pointer | signed-overflow | unsigned-overflow | div-by-zero`（默认全开，关闭项会在 `faf audit` 中高亮披露）。
-  - `[[obligations.cbmc.mutations]]`：可选故障变异门禁（`id`、`target`、`replace`、`with`）。
-- `[obligations.isabelle]`（`tier = "formal-proof"`）：包含 `session_root`、`session`、`theory`、`theorem` 及可选 `contract_predicate = "<ContractTheory>.<def>"`。
+  - `entry`：驱动入口函数名。
+  - `contract_header`：可选，所属模块的受控契约头 `proof:contracts/...h`；绑定后驱动实现与 `unwind` 归入派生层，工具强制校验驱动执行了该契约头中的断言。
+  - `sources`：可选，被测实现 `.c` 列表；设为空数组 `[]` 时作为纯契约单步归纳检查运行。
+  - `includes`、`defines`、`unwind`、`stubs`：头文件目录、编译宏（如启用下层对偶桩 `FAF_STUB_<DEP>=1`）、失败闭合循环展开界与显式声明的外部桩函数名。
+  - `witnesses`：可选，必须独立可达的 `FAF_WITNESS("<id>", ...)` 结果分区标识列表。
+  - `disable_checks`：可选，按需关闭 `bounds | pointer | signed-overflow | unsigned-overflow | div-by-zero`（默认全开，关闭项计入 `governed_sha256` 并在审计中披露）。
+- `[obligations.isabelle]`（`tier = "formal-proof"`，面向 `Isabelle2025-2`）：
+  - `session_root`、`session`、`theory`、`theorem` 及可选 `contract_predicate = "<ContractTheory>.<def>"`。
+  - `grounding`：可选，支撑该高阶证明契约假设的底层 `bounded-c` 义务 ID 列表（`faf audit` 自动追踪其联动接地状态）。

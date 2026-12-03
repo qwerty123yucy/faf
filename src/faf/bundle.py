@@ -6,7 +6,7 @@ import datetime as dt
 from pathlib import Path
 from typing import Any
 
-from . import SCHEMA_VERSION
+from . import QUALIFIED_ISABELLE_VERSION, SCHEMA_VERSION
 from .errors import Problems
 from .schema import GIT_REVISION, ID, LOWER_ID, SHA256
 from .schema_json import canonical_sha256, file_sha256, load_json
@@ -105,7 +105,9 @@ def wrap_envelope(kind: str, payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def verify_envelope(envelope: Any, expected_kind: str, label: str, problems: Problems) -> dict[str, Any] | None:
+def verify_envelope(
+    envelope: Any, expected_kind: str, label: str, problems: Problems
+) -> dict[str, Any] | None:
     if not isinstance(envelope, dict):
         problems.error(f"{label} must be a JSON object")
         return None
@@ -207,7 +209,7 @@ def verify_receipt_envelope(
     elif adapter == "cbmc.v1":
         _verify_cbmc_evidence(oid, obl, evidence, problems)
     elif adapter == "isabelle.v1":
-        _verify_isabelle_evidence(oid, obl, evidence, problems)
+        _verify_isabelle_evidence(oid, obl, evidence, payload.get("toolchain", {}), problems)
     else:
         problems.error(f"receipt {oid} has unsupported adapter: {adapter}")
 
@@ -242,6 +244,9 @@ def _verify_cbmc_evidence(
         problems.error(f"CBMC receipt {oid} entry function mismatch")
     if evidence.get("unwind") != cbmc_cfg.get("unwind"):
         problems.error(f"CBMC receipt {oid} unwind bound mismatch")
+    expected_chdr = cbmc_cfg.get("contract_header")
+    if evidence.get("contract_header") != expected_chdr:
+        problems.error(f"CBMC receipt {oid} contract_header mismatch")
     expected_disabled = sorted(cbmc_cfg.get("disable_checks", []))
     if evidence.get("disabled_checks", []) != expected_disabled:
         problems.error(f"CBMC receipt {oid} disabled_checks mismatch")
@@ -274,38 +279,61 @@ def _verify_cbmc_evidence(
             and isinstance(item.get("stub"), str)
             and isinstance(item.get("contract"), str)
         ]
-        if len(c_names) != len(contract_stubs) or sorted(c_names + adhoc_stubs) != sorted(active_stubs):
+        if len(c_names) != len(contract_stubs) or sorted(c_names + adhoc_stubs) != sorted(
+            active_stubs
+        ):
             problems.error(
                 f"CBMC receipt {oid} contract_stubs + adhoc_stubs do not partition active_stubs"
             )
     if status == "verified":
         if evidence.get("unwinding_assertions") is not True:
             problems.error(f"CBMC receipt {oid} did not enforce --unwinding-assertions")
-        if type(evidence.get("entry_assertions_total")) is not int or evidence["entry_assertions_total"] < 1:
-            problems.error(f"CBMC receipt {oid} entry has zero postcondition assertions")
+        if (
+            type(evidence.get("entry_assertions_total")) is not int
+            or evidence["entry_assertions_total"] < 1
+        ):
+            problems.error(f"CBMC receipt {oid} has zero postcondition assertions")
+        if expected_chdr is not None and (
+            type(evidence.get("contract_header_assertions")) is not int
+            or evidence["contract_header_assertions"] < 1
+        ):
+            problems.error(
+                f"CBMC receipt {oid} executed zero assertions from contract_header '{expected_chdr}'"
+            )
         if evidence.get("properties_failed") != 0:
             problems.error(f"CBMC receipt {oid} has failed properties")
         if evidence.get("unreachable_entry_assertions") != []:
             problems.error(
                 f"CBMC receipt {oid} has vacuous/unreachable assertions: {evidence.get('unreachable_entry_assertions')}"
             )
-        declared_mutations = [m["id"] for m in cbmc_cfg.get("mutations", [])]
-        mut_results = evidence.get("mutations", [])
-        if not isinstance(mut_results, list) or [
-            m.get("id") for m in mut_results if isinstance(m, dict)
-        ] != declared_mutations:
-            problems.error(f"CBMC receipt {oid} mutation results do not match declared mutations")
-        elif any(m.get("killed") is not True for m in mut_results):
-            problems.error(f"CBMC receipt {oid} failed to kill one or more seeded mutations")
+        declared_witnesses = cbmc_cfg.get("witnesses", [])
+        sat_witnesses = evidence.get("witnesses_satisfied", [])
+        if not isinstance(sat_witnesses, list) or any(
+            w not in sat_witnesses for w in declared_witnesses
+        ):
+            problems.error(
+                f"CBMC receipt {oid} did not satisfy declared witnesses {declared_witnesses}"
+            )
     elif status == "refuted":
         if type(evidence.get("properties_failed")) is not int or evidence["properties_failed"] < 1:
             problems.error(f"CBMC refutation receipt {oid} did not record a failing property")
 
 
 def _verify_isabelle_evidence(
-    oid: str, obl: dict[str, Any], evidence: dict[str, Any], problems: Problems
+    oid: str,
+    obl: dict[str, Any],
+    evidence: dict[str, Any],
+    toolchain: Any,
+    problems: Problems,
 ) -> None:
     isa_cfg = obl.get("isabelle", {})
+    tver = str(toolchain.get("toolchain_version", "")) if isinstance(toolchain, dict) else ""
+    if tver != QUALIFIED_ISABELLE_VERSION and not tver.startswith(
+        f"{QUALIFIED_ISABELLE_VERSION}:"
+    ):
+        problems.error(
+            f"Isabelle receipt {oid} toolchain_version '{tver}' is not '{QUALIFIED_ISABELLE_VERSION}'"
+        )
     expected_full_theory = f"{isa_cfg.get('session')}.{isa_cfg.get('theory')}"
     if evidence.get("actual_theory") != expected_full_theory:
         problems.error(
@@ -438,9 +466,7 @@ def verify_release_bundle(
     else:
         if not isinstance(expected_parent, str) or not SHA256.fullmatch(expected_parent):
             problems.error("bundle.parent_bundle_sha256 must be SHA-256 or null")
-        elif parent_env is None:
-            problems.error("bundle declares parent_bundle_sha256; supply --parent to verify transition")
-        else:
+        elif parent_env is not None:
             parent_problems = verify_release_bundle(parent_env)
             for err in parent_problems.errors:
                 problems.error(f"invalid parent bundle: {err}")

@@ -1,22 +1,25 @@
-# FAF 8 Agent 操作卡（面向通用 / 轻量 Agent）
+# FAF Agent 操作卡（面向通用 / 轻量 Agent 与多子 Agent 专职协作）
 
-每次开始工作先运行 `faf audit --project-root <PROOF> --repo <ID>=<PATH>` 查看当前模块契约、未验缺口与受控边界。遇到报错时优先按报错末尾 `[fix: ...]` 提示逐项修正，不要猜测绕过。
+通用或轻量模型在同一会话上下文内同时承担“模块建模、裸机头文件调优、CBMC 符号驱动、Isabelle 证明与自我审视”时，容易出现上下文膨胀、注意力稀释以及弱化规格迁就实现的偏移。
 
-## 1. 四步标准流程（严禁把“重构结构”与“改语义/证契约”混在一步）
+## 多子 Agent 工具隔离编排（推荐，`agents/claude_agents.json`）
 
-1. **物理收口外部侵入（改 C 结构体）**：用 `src/faf/resources/faf_private.h` 中的 `FAF_PRIV(ALLOW_FLAG, field)` 保护模块内部字段，顺着编译器报错把外部文件直接读写字段的代码收口为本模块的显式函数。
-2. **小步重构并锁死特例（跑 `faf equiv`）**：拆分脏函数（锁内纯状态计算、锁外副作用执行）后，必须运行 `faf equiv --from-obligation <ID> --harness <eq.c> --entry <fn>` 对比 `HEAD` 与当前工作树。除人工批准的显式 `intended_diff(...)` 缺陷修复域外，禁止改变旧代码在任何特例分支上的返回值、状态与外部调用序列。
-3. **纯 C 契约、契约桩与叶子模拟（跑 `faf check` + `faf run`）**：
-   - 将模块的公开契约写成无循环、无 `__CPROVER_assume` 的纯值头文件 `contracts/<mod>_spec.h`，必要时配套提供基于 `*_spec.h` 的可复用受控契约桩 `contracts/<mod>_stub.h`，一并登记到 `modules.toml` 的 `contracts`；
-   - 在 `harnesses/<mod>_harness.c` 中 `#include "<mod>_spec.h"`（上层 C 模块消费下层模块时 `#include "<dep>_stub.h"`），对真实 C 源码执行前向模拟验证与故障变异检出（`sources = ["impl:..."]`）。
-4. **上层组合**：
-   - 跨模块 C 实现验证：直接包含下层已验模块的 `*_stub.h`（`faf audit` 自动区分 `contract_stubs` 与局部 `adhoc_stubs`）；
-   - 有限状态机与多核并发交错：用 `cbmc.v1`（`sources = []`）组合各依赖模块的 `*_spec.h` 执行单步归纳不变量检查（`__CPROVER_assume(inv(s)); s' = step(s, ev); assert(inv(s'));`）；
-   - 无界列表/树归纳或硬件弱内存模型：按需使用 `isabelle.v1`（`formal-proof`）。
+当运行环境支持子 Agent 配置（如 Claude Code `--agent faf-coordinator --agents agents/claude_agents.json`）时，通过**工具权限物理隔离**将形式化验证方法论拆分为 6 个单一职责角色：
 
-## 2. 硬性红线（工具自动拦截）
+1. **`faf-coordinator`（顶层薄编排器，仅持 `Agent`/`Task`/`Read`/`Glob`，无 `Bash`/`Write`/`Edit` 权限）**：不在主上下文通读大段源码或手写验证文件，仅按“契约建模 $\rightarrow$ 分域验证 $\rightarrow$ 红队对抗审视”状态机前台同步调度顺序阶段，并在返工时复用对应执行子 Agent 会话。
+2. **`faf-modeler`（建模与契约）**：按语义子系统划分模块边界（区分 `contracts` 与 `private`，不压扁为单一巨石模块），对照公开头文件全集编写 `assurance/*.toml` 与单源无循环契约头 `contracts/*_contract.h`（覆盖纯规格、`FAF_CHECK`、`FAF_WITNESS` 及全分支可达的 `#ifdef FAF_STUB_<MOD>` 对偶桩），如实填写 `bridge_note` 与 `grounding`，跑通 `faf check`。
+3. **`faf-c-refactor`（C 封装与差分重构，按需调用）**：仅在需修改 `impl:` C 源码时调用，用 `FAF_PRIV` 封口结构体内部成员、分离纯状态决策与外部副作用，并通过真实调用 `faf_old_*` 的 `faf equiv`（及经确认的 `intended_diff`）验证行为保持或精确圈定缺陷修复域，禁止触碰 `assurance/` 与 `contracts/`。
+4. **`faf-cbmc-verifier`（CBMC 符号验证）**：在不修改受治理契约的前提下，直接复用 `impl:` 真实业务头文件，编写基于 `nondet_faf_*` 全域符号输入与外部副作用检查的 `harnesses/*_harness.c`，跑通 `faf run --adapter cbmc.v1`。
+5. **`faf-isabelle-prover`（`Isabelle2025-2` 形式化验证）**：维护模块密封边界（`contracts` / `private` / `exports`），通过公开导出特征引理而非跨模块展开私有 `_def` 完成证明，跑通 `faf run --adapter isabelle.v1`。
+6. **`faf-adversarial-auditor`（独立只读对抗审视，仅持 `Read`/`Grep`/`Glob`/`Bash`，无 `Write`/`Edit` 权限）**：每次以独立新视角对照真实源码、契约与 `faf audit` 输出，审查接口完备性、对偶桩分支剪枝、非原子窗口与错误码过约束、控制流尾段覆盖，并在 `/tmp` 副本做语义变异试探检验后置判别力；返回 `VERDICT: REJECT` 时由编排器派回对应子 Agent 闭环修正，直至 `VERDICT: PASS`。
 
-- **职责分离（未经授权不改契约与门禁）**：`intents`、`contracts`（`*_spec.h` / `*_stub.h` / `*.thy`）、`c_shims`、`disable_checks` 与 `mutations` 由任务制定人或审阅人锁定在 `governed_sha256` 中；执行 Agent 不得自行弱化契约或挑选凑数变异。
-- **禁止跨模块破封与无主头文件**：禁止 `#include` 或 `imports` 其他模块的 `private` 文件；`proof:` 仓库内所有 `.h` 必须归属 `modules.toml`（`contracts` 或 `private`）或位于硬件汇编垫片目录 `proof:c_shims/`；Isabelle 证明禁止展开依赖模块未导出的 `*_def` / `*.simps`。
-- **禁止覆盖被测实现与 `assert(...)` 内嵌函数调用**：Harness 严禁重定义被测 `.c` 的外部函数或全局变量；所有非桩函数内必须先写 `rc = fn(...); assert(rc == 0);`，严禁直接写 `assert(fn(...) == 0);`，且每条非桩 `assert` 均须通过 `--cover assertion` 可达性门禁。
-- **禁止隐性逃逸**：被测实现源码与纯 C 契约头严禁包含 `__CPROVER_assume`；Isabelle 理论严禁包含 `sorry`、`oops`、`admit`、`axiomatization`、`oracle` 或 `ML`。做不到的部分如实设为 `status = "open"` 并写明 `blocker` 与 `reason`。
+（若在无子 Agent 支持的单会话环境中执行，仍须按上述阶段顺序分步推进并逐项自检；清单字段规范与最小样例见 `docs/SCHEMA.md` 与 `examples/golden/`，遇到报错按末尾 `[fix: ...]` 修正。）
+
+---
+
+## 硬性红线（工具机械拦截）
+
+- **职责分离（未经授权不改受治理边界）**：`intents`、`contracts`、`bridge_note`、`witnesses`、驱动前置 `FAF_ASSUME`、`stubs`、`defines`、`c_shims` 与 `disable_checks` 锁定在 `governed_sha256` 中；执行层可调整 `unwind`、私有理论与已锚定驱动的机械样板，但不得擅自弱化契约、删减见证或增改前置假设。
+- **禁止跨模块破封、自桩与无主头文件**：禁止 `#include`/`imports` 他模块 `private`；模块自验时禁止启用自身 `FAF_STUB_*`（工具自动在无特权调用方视图下对 `#ifdef FAF_STUB_*` 执行编译与类型预检）；`proof:` 内所有 `.h` 须归属 `modules.toml` 或位于 `proof:c_shims/`；`Isabelle2025-2` 证明禁止直接或经本地辅助引理间接展开依赖模块未导出的定义或 `.simps`。
+- **禁止覆盖被测符号、空洞差分、类型错配与断言内嵌副作用**：Harness 禁止重定义被测 `.c` 的外部符号；`faf equiv` 强制核验 `faf_old_*` 与新版函数双侧真实可达；`cc -fsyntax-only` 前置类型检查拦截指针/整数隐式错配与隐式函数声明；非纯函数返回值须先赋给局部变量再传入 `assert`/`FAF_CHECK`/`FAF_WITNESS`。
+- **禁止隐性逃逸**：被测源码与契约纯规格段禁止包含 `__CPROVER_assume`/`FAF_ASSUME`；契约头经 `cc -E` 后禁止出现循环；`Isabelle2025-2` 理论禁止含 `sorry`/`oops`/`admit`/`axiomatization`/`oracle`/`ML`。未闭环义务如实设为 `status = "open"` 并写明 `blocker` 与 `reason`。

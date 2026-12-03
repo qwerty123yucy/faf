@@ -49,6 +49,30 @@ class RepositoryState:
         }
 
 
+def resolve_repo_ref(ref: str, repo_roots: dict[str, Path]) -> Path:
+    repo, rel = ref.split(":", 1)
+    if repo not in repo_roots:
+        raise AssuranceError(f"unbound repository '{repo}' in reference '{ref}'")
+    root = repo_roots[repo].resolve()
+    resolved = (root / rel).resolve()
+    if not resolved.is_relative_to(root):
+        raise AssuranceError(f"path escapes repository '{repo}': {ref}")
+    return resolved
+
+
+def ref_for_resolved(path: Path, repo_roots: dict[str, Path]) -> str | None:
+    resolved = path.resolve()
+    matches = [
+        (ident, root.resolve())
+        for ident, root in repo_roots.items()
+        if resolved.is_relative_to(root.resolve())
+    ]
+    if not matches:
+        return None
+    ident, root = max(matches, key=lambda item: len(item[1].parts))
+    return f"{ident}:{resolved.relative_to(root).as_posix()}"
+
+
 def parse_repo_bindings(
     project_root: Path,
     cli_repos: list[str],

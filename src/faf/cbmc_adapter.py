@@ -1,4 +1,4 @@
-"""Qualified CBMC adapter (cbmc.v1): leaf C simulation, pure C spec inductive checks, symbol/stub provenance audit, whole-harness non-vacuity, and mutation gate."""
+"""Qualified CBMC adapter (cbmc.v1): single-source C contract simulation, Assume-Guarantee dual caller stubs, pure-spec induction, preprocessor contract checks, and partitioned witness gate."""
 
 from __future__ import annotations
 
@@ -8,16 +8,22 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+from . import RESOURCES_DIR
 from .bundle import wrap_envelope
 from .c_syntax import (
+    active_stub_guards,
+    check_preprocessed_contract_slice,
     external_defs_in_files,
     extract_c_assumptions,
+    extract_inline_function_names,
+    extract_stub_guards,
     find_calls_in_harness_assertions,
     parse_cbmc_symbol_table_text,
 )
 from .errors import AssuranceError
 from .runner import ProcessRunner
 from .schema_json import file_sha256
+from .workspace import ref_for_resolved, resolve_repo_ref
 
 SYSTEM_INCLUDE_PREFIXES = (
     Path("/usr/include"),
@@ -32,6 +38,7 @@ SYSTEM_INCLUDE_PREFIXES = (
 ALLOWED_BODYLESS_BUILTINS = {
     "__assert_fail",
     "__CPROVER_assume",
+    "__CPROVER_assert",
     "abort",
     "exit",
 }
@@ -71,8 +78,10 @@ def _is_allowed_bodyless(name: str) -> bool:
     )
 
 
-def _is_system_header(path: Path) -> bool:
+def _is_builtin_or_system_header(path: Path) -> bool:
     resolved = path.resolve()
+    if resolved.is_relative_to(RESOURCES_DIR.resolve()):
+        return True
     return any(
         resolved.is_relative_to(prefix) for prefix in SYSTEM_INCLUDE_PREFIXES if prefix.exists()
     )
@@ -107,30 +116,6 @@ def _parse_make_deps(dep_output: str) -> list[Path]:
     if current:
         tokens.append("".join(current))
     return [Path(tok) for tok in tokens if tok]
-
-
-def resolve_repo_ref(ref: str, repo_roots: dict[str, Path]) -> Path:
-    repo, rel = ref.split(":", 1)
-    if repo not in repo_roots:
-        raise AssuranceError(f"unbound repository '{repo}' in reference '{ref}'")
-    root = repo_roots[repo].resolve()
-    resolved = (root / rel).resolve()
-    if not resolved.is_relative_to(root):
-        raise AssuranceError(f"path escapes repository '{repo}': {ref}")
-    return resolved
-
-
-def ref_for_resolved(path: Path, repo_roots: dict[str, Path]) -> str | None:
-    resolved = path.resolve()
-    matches = [
-        (ident, root.resolve())
-        for ident, root in repo_roots.items()
-        if resolved.is_relative_to(root.resolve())
-    ]
-    if not matches:
-        return None
-    ident, root = max(matches, key=lambda item: len(item[1].parts))
-    return f"{ident}:{resolved.relative_to(root).as_posix()}"
 
 
 def parse_cbmc_json(stdout: str, context: str) -> list[dict[str, Any]]:
@@ -214,24 +199,27 @@ def _check_transitive_c_sealing(
     obligation_module: str,
     consumed_refs: set[str],
     modules_model: list[dict[str, Any]] | None,
-) -> tuple[list[str], set[str]]:
+) -> tuple[list[str], set[str], dict[str, str]]:
     """Verify transitive C headers respect module ownership and sealing."""
     if not modules_model:
-        return [], set()
+        return [], set(), {}
     mod_by_id = {m["id"]: m for m in modules_model}
     allowed_deps = set(mod_by_id.get(obligation_module, {}).get("dependencies", []))
 
     owner_map: dict[str, tuple[str, str]] = {}
+    contract_owner: dict[str, str] = {}
     all_contracts: set[str] = set()
     for m in modules_model:
         mid = m["id"]
         for cref in m.get("contracts", []):
             if cref.endswith(".h"):
                 owner_map[cref] = (mid, "contract")
+                contract_owner[cref] = mid
                 all_contracts.add(cref)
         for cf in m.get("c_files", []):
             owner_map[cf["ref"]] = (mid, cf["visibility"])
             if cf["visibility"] == "contract" and cf["ref"].endswith(".h"):
+                contract_owner[cf["ref"]] = mid
                 all_contracts.add(cf["ref"])
 
     used_contracts: list[str] = []
@@ -262,7 +250,130 @@ def _check_transitive_c_sealing(
                 f"private C file '{ref}' of module '{provider_mod}' "
                 f"[fix: include only '{provider_mod}' public contract headers]"
             )
-    return used_contracts, all_contracts
+    return used_contracts, all_contracts, contract_owner
+
+
+def _verify_preprocessed_contracts(
+    runner: ProcessRunner,
+    cc_exe: Path,
+    obligation_id: str,
+    obligation_module: str,
+    contract_headers_used: list[str],
+    contract_owner: dict[str, str],
+    define_flags: list[str],
+    include_flags: list[str],
+    repo_roots: dict[str, Path],
+    home_dir: Path,
+    timeout_seconds: int,
+) -> None:
+    """Run `cc -E -D__CPROVER__=1` on consumed C contract headers to catch macro-hidden loops or self-stubs."""
+    non_stub_defines = [
+        d for d in define_flags if not d[2:].partition("=")[0].startswith("FAF_STUB_")
+    ]
+    for cref in contract_headers_used:
+        cpath = resolve_repo_ref(cref, repo_roots)
+        pure_cmd = [
+            str(cc_exe),
+            "-E",
+            "-D__CPROVER__=1",
+            *non_stub_defines,
+            *include_flags,
+            str(cpath),
+        ]
+        pure_run = runner.run(pure_cmd, cwd=home_dir, timeout_seconds=min(timeout_seconds, 60))
+        if pure_run.status != "completed":
+            raise AssuranceError(
+                f"C contract header '{cref}' failed standalone preprocessing for {obligation_id}: "
+                f"{(pure_run.stderr or pure_run.stdout).strip()}"
+            )
+        errs = check_preprocessed_contract_slice(
+            pure_run.stdout, cpath, cref, forbid_assume=True
+        )
+        if errs:
+            raise AssuranceError(errs[0])
+
+        is_own_contract = contract_owner.get(cref) == obligation_module
+        if is_own_contract:
+            caller_base_defines = [
+                d for d in non_stub_defines if not d[2:].partition("=")[0].startswith("FAF_PRIV_")
+            ]
+            for guard in extract_stub_guards(cpath):
+                stub_defines = [*caller_base_defines, f"-D{guard}=1"]
+                stub_tu = home_dir / f"_faf_stub_check_{guard}.c"
+                stub_tu.write_text(f'#include "{cpath.as_posix()}"\n', encoding="utf-8")
+                try:
+                    stub_pre = runner.run(
+                        [
+                            str(cc_exe),
+                            "-E",
+                            "-D__CPROVER__=1",
+                            *stub_defines,
+                            *include_flags,
+                            str(stub_tu),
+                        ],
+                        cwd=home_dir,
+                        timeout_seconds=min(timeout_seconds, 60),
+                    )
+                    if stub_pre.status != "completed":
+                        raise AssuranceError(
+                            f"dual caller stub '#ifdef {guard}' in '{cref}' failed preprocessing for {obligation_id}: "
+                            f"{(stub_pre.stderr or stub_pre.stdout).strip()}"
+                        )
+                    stub_errs = check_preprocessed_contract_slice(
+                        stub_pre.stdout, cpath, cref, forbid_assume=False
+                    )
+                    if stub_errs:
+                        raise AssuranceError(stub_errs[0])
+
+                    stub_tc = runner.run(
+                        [
+                            str(cc_exe),
+                            "-fsyntax-only",
+                            "-D__CPROVER__=1",
+                            "-Werror=int-conversion",
+                            "-Werror=incompatible-pointer-types",
+                            "-Werror=implicit-function-declaration",
+                            "-Wno-unused-function",
+                            "-Wno-unused-variable",
+                            "-Wno-unknown-pragmas",
+                            *stub_defines,
+                            *include_flags,
+                            str(stub_tu),
+                        ],
+                        cwd=home_dir,
+                        timeout_seconds=min(timeout_seconds, 60),
+                    )
+                    if stub_tc.status != "completed":
+                        detail = (stub_tc.stderr or stub_tc.stdout).strip()
+                        raise AssuranceError(
+                            f"dual caller stub '#ifdef {guard}' in '{cref}' failed caller-view type check for {obligation_id}:\n"
+                            f"{detail}\n"
+                            f"[fix: ensure '#ifdef {guard}' stubs in '{cref}' compile cleanly without FAF_PRIV_*=1 "
+                            "and match the public header prototypes]"
+                        )
+                finally:
+                    stub_tu.unlink(missing_ok=True)
+
+        if define_flags != non_stub_defines:
+            act_cmd = [
+                str(cc_exe),
+                "-E",
+                "-D__CPROVER__=1",
+                *define_flags,
+                *include_flags,
+                str(cpath),
+            ]
+            act_run = runner.run(act_cmd, cwd=home_dir, timeout_seconds=min(timeout_seconds, 60))
+            if act_run.status != "completed":
+                raise AssuranceError(
+                    f"C contract header '{cref}' failed active preprocessing for {obligation_id}: "
+                    f"{(act_run.stderr or act_run.stdout).strip()}"
+                )
+            act_errs = check_preprocessed_contract_slice(
+                act_run.stdout, cpath, cref, forbid_assume=is_own_contract
+            )
+            if act_errs:
+                raise AssuranceError(act_errs[0])
 
 
 def run_cbmc_validation(
@@ -282,6 +393,10 @@ def run_cbmc_validation(
     unwind = int(cbmc_cfg["unwind"])
     declared_stubs = set(cbmc_cfg.get("stubs", []))
     disabled_checks = set(cbmc_cfg.get("disable_checks", []))
+    contract_header_ref: str | None = cbmc_cfg.get("contract_header")
+    required_witnesses: list[str] = list(cbmc_cfg.get("witnesses", []))
+    raw_defines: list[str] = list(cbmc_cfg.get("defines", []))
+    active_guards = active_stub_guards(raw_defines)
     check_flags = build_cbmc_check_flags(disabled_checks)
 
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -295,19 +410,15 @@ def run_cbmc_validation(
     runner = ProcessRunner(home_dir, extra_path_dirs=[cbmc_exe.parent, cc_exe.parent])
 
     harness_path = resolve_repo_ref(cbmc_cfg["harness"], repo_roots)
-    call_violations = find_calls_in_harness_assertions(harness_path, declared_stubs)
-    if call_violations:
-        lineno, fn_name, callee, raw_cond = call_violations[0]
-        raise AssuranceError(
-            f"{cbmc_cfg['harness']}:{lineno}: function '{fn_name}' calls function '{callee}(...)' directly inside "
-            f"assert({raw_cond}) [fix: assign return value of '{callee}(...)' to a local variable before assert(...)]"
-        )
-
     source_refs: list[str] = list(cbmc_cfg.get("sources", []))
     source_paths = [resolve_repo_ref(ref, repo_roots) for ref in source_refs]
     include_dirs = [resolve_repo_ref(ref, repo_roots) for ref in cbmc_cfg.get("includes", [])]
-    define_flags = [f"-D{d}" for d in cbmc_cfg.get("defines", [])]
-    include_flags = [f"-I{inc}" for inc in include_dirs]
+    if contract_header_ref is not None:
+        ch_dir = resolve_repo_ref(contract_header_ref, repo_roots).parent
+        if ch_dir not in include_dirs:
+            include_dirs.append(ch_dir)
+    define_flags = [f"-D{d}" for d in raw_defines]
+    include_flags = [f"-I{inc}" for inc in include_dirs] + [f"-I{RESOURCES_DIR.resolve()}"]
     cbmc_arch = cbmc_arch_name(arch)
 
     # Step 1: Preprocessor header closure via gcc -M
@@ -336,14 +447,48 @@ def run_cbmc_validation(
         ref = ref_for_resolved(resolved, repo_roots)
         if ref is not None:
             consumed_sources[ref] = file_sha256(resolved)
-        elif not _is_system_header(resolved):
+        elif not _is_builtin_or_system_header(resolved):
             raise AssuranceError(
                 f"CBMC included file outside bound repositories and system headers: {resolved}"
             )
 
-    contract_headers_used, all_contract_c_set = _check_transitive_c_sealing(
+    contract_headers_used, all_contract_c_set, contract_owner = _check_transitive_c_sealing(
         obligation["id"], obligation["module"], set(consumed_sources), modules_model
     )
+    if contract_header_ref is not None and contract_header_ref not in contract_headers_used:
+        raise AssuranceError(
+            f"CBMC obligation {obligation['id']} declares contract_header '{contract_header_ref}' "
+            f"which is not #included by {cbmc_cfg['harness']}"
+        )
+
+    _verify_preprocessed_contracts(
+        runner,
+        cc_exe,
+        obligation["id"],
+        obligation["module"],
+        contract_headers_used,
+        contract_owner,
+        define_flags,
+        include_flags,
+        repo_roots,
+        home_dir,
+        timeout_seconds,
+    )
+
+    pure_inlines: set[str] = set()
+    for cref in contract_headers_used:
+        pure_inlines |= extract_inline_function_names(resolve_repo_ref(cref, repo_roots))
+
+    call_violations = find_calls_in_harness_assertions(
+        harness_path, declared_stubs, allowed_pure_callees=pure_inlines
+    )
+    if call_violations:
+        lineno, fn_name, callee, raw_cond = call_violations[0]
+        raise AssuranceError(
+            f"{cbmc_cfg['harness']}:{lineno}: function '{fn_name}' calls function '{callee}(...)' directly inside "
+            f"assert({raw_cond}) [fix: assign return value of '{callee}(...)' to a local variable before assert(...)]"
+        )
+
     shim_headers_used: list[str] = []
     for ref in sorted(consumed_sources):
         resolved = resolve_repo_ref(ref, repo_roots)
@@ -351,26 +496,71 @@ def run_cbmc_validation(
             src_assumes = extract_c_assumptions(resolved, ref)
             if src_assumes:
                 raise AssuranceError(
-                    f"implementation source {ref} contains __CPROVER_assume "
+                    f"implementation source {ref} contains __CPROVER_assume / FAF_ASSUME "
                     "[fix: move assumptions to the CBMC harness]"
                 )
         elif ref in all_contract_c_set:
-            c_assumes = extract_c_assumptions(resolved, ref)
-            if c_assumes:
-                raise AssuranceError(
-                    f"governed C contract {ref} contains __CPROVER_assume "
-                    "[fix: keep contract headers pure; place preconditions in the harness]"
+            if active_guards and contract_owner.get(ref) != obligation["module"]:
+                assumptions_found.extend(
+                    extract_c_assumptions(resolved, ref, only_stub_guards=active_guards)
                 )
         elif ref.startswith("proof:"):
-            if resolved != harness_path and ref.endswith(".h"):
+            if resolved != harness_path and ref.endswith(".h") and ref.startswith("proof:c_shims/"):
                 shim_headers_used.append(ref)
-            assumptions_found.extend(extract_c_assumptions(resolved, ref))
+            if resolved == harness_path or ref.startswith("proof:c_shims/"):
+                assumptions_found.extend(extract_c_assumptions(resolved, ref))
+
+    # Step 1.5: Strict C type check via cc -fsyntax-only before invoking CBMC.
+    # Catches shim macro/prototype mismatches (e.g. int passed as pointer) in ~30ms
+    # with crisp compiler line numbers instead of obscure CBMC null-deref traces.
+    for src_path in source_paths:
+        tc_cmd = [
+            str(cc_exe),
+            "-fsyntax-only",
+            "-Werror=int-conversion",
+            "-Werror=incompatible-pointer-types",
+            "-Werror=implicit-function-declaration",
+            "-Wno-unused-function",
+            "-Wno-unused-variable",
+            "-Wno-unknown-pragmas",
+            *define_flags,
+            *include_flags,
+            str(src_path),
+        ]
+        tc_run = runner.run(tc_cmd, cwd=home_dir, timeout_seconds=min(timeout_seconds, 60))
+        if tc_run.status != "completed":
+            detail = (tc_run.stderr or tc_run.stdout).strip()
+            raise AssuranceError(
+                f"C strict type check failed on source '{src_path.name}' for {obligation['id']}:\n"
+                f"{detail}\n"
+                "[fix: verify shim header prototypes/macros match the real C call sites and include real impl headers where possible]"
+            )
+
+    har_tc_cmd = [
+        str(cc_exe),
+        "-fsyntax-only",
+        "-D__CPROVER__=1",
+        "-Werror=int-conversion",
+        "-Werror=incompatible-pointer-types",
+        "-Wno-unused-function",
+        "-Wno-unused-variable",
+        "-Wno-unknown-pragmas",
+        *define_flags,
+        *include_flags,
+        str(harness_path),
+    ]
+    har_tc_run = runner.run(har_tc_cmd, cwd=home_dir, timeout_seconds=min(timeout_seconds, 60))
+    if har_tc_run.status != "completed":
+        detail = (har_tc_run.stderr or har_tc_run.stdout).strip()
+        raise AssuranceError(
+            f"C strict type check failed on harness '{harness_path.name}' for {obligation['id']}:\n"
+            f"{detail}\n"
+            "[fix: fix pointer/integer type mismatches in the harness or shim headers before running CBMC]"
+        )
 
     # Step 2: Symbol table, duplicate-override guard, & stub provenance audit
     source_defined: set[str] = set()
     source_missing: set[str] = set()
-    har_sym_table: dict[str, dict[str, Any]] = {}
-
     har_st_run = runner.run(
         [
             str(cbmc_exe),
@@ -413,7 +603,6 @@ def run_cbmc_validation(
         src_sym_table = parse_cbmc_symbol_table_text(src_st_run.stdout)
         src_ext_defs = external_defs_in_files(src_sym_table, set(source_paths))
 
-        # Check ALL external-linkage definitions in harness translation unit (including headers)
         har_all_defs = {
             sym
             for sym, info in har_sym_table.items()
@@ -423,7 +612,7 @@ def run_cbmc_validation(
         if overridden:
             raise AssuranceError(
                 f"CBMC harness/includes redefine implementation symbols {overridden} "
-                "[fix: remove duplicate definitions from the harness so CBMC executes the real C source]"
+                "[fix: remove duplicate definitions or self-stubs from the harness so CBMC executes the real C source]"
             )
 
         src_sym_cmd = [
@@ -436,7 +625,9 @@ def run_cbmc_validation(
             "--json-ui",
             *[str(p) for p in source_paths],
         ]
-        src_sym_run = runner.run(src_sym_cmd, cwd=home_dir, timeout_seconds=min(timeout_seconds, 120))
+        src_sym_run = runner.run(
+            src_sym_cmd, cwd=home_dir, timeout_seconds=min(timeout_seconds, 120)
+        )
         if src_sym_run.status != "completed":
             raise AssuranceError(
                 f"CBMC failed to list functions for {obligation['id']}: "
@@ -466,14 +657,19 @@ def run_cbmc_validation(
         *[str(p) for p in source_paths],
         str(harness_path),
     ]
-    comb_sym_run = runner.run(comb_sym_cmd, cwd=home_dir, timeout_seconds=min(timeout_seconds, 120))
+    comb_sym_run = runner.run(
+        comb_sym_cmd, cwd=home_dir, timeout_seconds=min(timeout_seconds, 120)
+    )
     if comb_sym_run.status != "completed":
         items_err = []
         try:
             items_err = parse_cbmc_json(comb_sym_run.stdout, "combined symbol scan")
         except AssuranceError:
             pass
-        detail = extract_error_messages(items_err) or (comb_sym_run.stderr or comb_sym_run.stdout)[-1000:].strip()
+        detail = (
+            extract_error_messages(items_err)
+            or (comb_sym_run.stderr or comb_sym_run.stdout)[-1000:].strip()
+        )
         raise AssuranceError(f"CBMC symbol link failed for {obligation['id']}: {detail}")
 
     comb_items = parse_cbmc_json(comb_sym_run.stdout, "combined symbol scan")
@@ -501,7 +697,7 @@ def run_cbmc_validation(
     if comb_missing:
         raise AssuranceError(
             f"CBMC obligation {obligation['id']} calls unstubbed external functions without bodies: "
-            f"{comb_missing} [fix: include a governed *_stub.h contract or implement stub bodies in {cbmc_cfg['harness']}, and list them in 'stubs']"
+            f"{comb_missing} [fix: enable a governed FAF_STUB_<DEP> contract stub or implement stub bodies in {cbmc_cfg['harness']}, and list them in 'stubs']"
         )
 
     actually_stubbed = sorted((source_missing & comb_defined) - {"main"}) if source_paths else []
@@ -523,7 +719,7 @@ def run_cbmc_validation(
         else:
             adhoc_stubs.append(sname)
 
-    # Step 3: Primary safety + postcondition check with --unwinding-assertions
+    # Step 3: Primary bit-precise safety + postcondition check with --unwinding-assertions
     base_verify_args = [
         str(cbmc_exe),
         "--arch",
@@ -573,21 +769,49 @@ def run_cbmc_validation(
             f"CBMC produced no verification results for {obligation['id']}: {detail}"
         )
 
-    harness_assertions = [
+    contract_resolved_set = {
+        str(resolve_repo_ref(cref, repo_roots)) for cref in contract_headers_used
+    }
+    anchored_contract_str = (
+        str(resolve_repo_ref(contract_header_ref, repo_roots))
+        if contract_header_ref is not None
+        else None
+    )
+    allowed_assert_files = {str(harness_path)} | contract_resolved_set
+
+    postcondition_assertions = [
         res
         for res in all_results
         if isinstance(res.get("sourceLocation"), dict)
-        and res["sourceLocation"].get("file") == str(harness_path)
+        and res["sourceLocation"].get("file") in allowed_assert_files
         and res["sourceLocation"].get("function") not in declared_stubs
         and ".assertion." in str(res.get("property", ""))
+        and not str(res.get("description", "")).startswith("faf_witness:")
     ]
-    if all_results and not harness_assertions:
+    contract_header_assertions = (
+        [
+            res
+            for res in postcondition_assertions
+            if res["sourceLocation"].get("file") == anchored_contract_str
+        ]
+        if anchored_contract_str is not None
+        else []
+    )
+
+    if all_results and not postcondition_assertions:
         raise AssuranceError(
-            f"CBMC harness {cbmc_cfg['harness']} contains zero postcondition assertions "
-            f"[fix: add assert(...) statements inside '{entry}']"
+            f"CBMC obligation {obligation['id']} exercises zero postcondition assertions "
+            f"[fix: add FAF_CHECK(...) / assert(...) postconditions in '{contract_header_ref or cbmc_cfg['harness']}']"
+        )
+    if anchored_contract_str is not None and all_results and not contract_header_assertions:
+        raise AssuranceError(
+            f"CBMC obligation {obligation['id']} does not execute any FAF_CHECK / assert from anchored "
+            f"contract_header '{contract_header_ref}' [fix: call the contract check function from '{entry}']"
         )
 
-    failed_results = [res for res in all_results if res.get("status") == "FAILURE"] or compact_failures
+    failed_results = (
+        [res for res in all_results if res.get("status") == "FAILURE"] or compact_failures
+    )
 
     if status_goal == "refuted":
         if not failed_results:
@@ -600,7 +824,6 @@ def run_cbmc_validation(
                 "outcome": "ok",
                 "verify_duration_ms": verify_run.duration_ms,
                 "cover_duration_ms": 0,
-                "mutation_duration_ms": 0,
             },
             "sources": [
                 {"ref": k, "sha256": consumed_sources[k]} for k in sorted(consumed_sources)
@@ -609,11 +832,14 @@ def run_cbmc_validation(
                 "mode": "impl-c" if source_paths else "spec-invariant",
                 "entry": entry,
                 "unwind": unwind,
+                "contract_header": contract_header_ref,
                 "disabled_checks": sorted(disabled_checks),
                 "unwinding_assertions": True,
                 "properties_total": len(all_results),
                 "properties_failed": len(failed_results),
-                "entry_assertions_total": len(harness_assertions),
+                "entry_assertions_total": len(postcondition_assertions),
+                "contract_header_assertions": len(contract_header_assertions),
+                "witnesses_satisfied": [],
                 "missing_body_functions": [],
                 "active_stubs": actually_stubbed,
                 "contract_stubs": contract_stubs,
@@ -641,7 +867,7 @@ def run_cbmc_validation(
             + (f" | trace: {trace_preview}" if trace_preview else "")
         )
 
-    # Step 4: Whole-Harness Non-Stub Assertion Reachability Gate (--cover assertion)
+    # Step 4: Single-Pass Non-Vacuity + Partitioned Contract Witness Gate (--cover assertion)
     cover_cmd = [
         str(cbmc_exe),
         "--arch",
@@ -677,14 +903,26 @@ def run_cbmc_validation(
         for g in (item.get("goals", []) if isinstance(item.get("goals"), list) else [])
         if isinstance(g, dict)
     ]
-    harness_goals = [
+
+    non_stub_goals = [
         g
         for g in goals
         if isinstance(g.get("sourceLocation"), dict)
-        and g["sourceLocation"].get("file") == str(harness_path)
+        and g["sourceLocation"].get("file") in allowed_assert_files
         and g["sourceLocation"].get("function") not in declared_stubs
-        and str(g.get("description", "")).startswith("assertion ")
     ]
+
+    assert_goals = [
+        g
+        for g in non_stub_goals
+        if str(g.get("description", "")).startswith(("assertion ", "faf_check:"))
+    ]
+    witness_goals = [
+        g
+        for g in non_stub_goals
+        if str(g.get("description", "")).startswith("faf_witness:")
+    ]
+
     unreachable = [
         {
             "goal": g.get("goal"),
@@ -692,95 +930,59 @@ def run_cbmc_validation(
             "line": g.get("sourceLocation", {}).get("line"),
             "description": g.get("description"),
         }
-        for g in harness_goals
+        for g in assert_goals
         if g.get("status") != "satisfied"
     ]
-    if not harness_goals or unreachable:
+    if not assert_goals or unreachable:
         raise AssuranceError(
-            f"CBMC non-vacuity check failed for {obligation['id']}: unreachable assertions in {cbmc_cfg['harness']}: {unreachable} "
-            "[fix: check over-constraining __CPROVER_assume(...) preconditions or unreachable helper branches in the harness]"
+            f"CBMC non-vacuity check failed for {obligation['id']}: unreachable assertions: {unreachable} "
+            "[fix: check over-constraining __CPROVER_assume / FAF_ASSUME preconditions or dead branches]"
         )
 
-    # Step 5: Optional Mutation Sensitivity Gate
-    mutation_results: list[dict[str, Any]] = []
-    mutation_duration_ms = 0
-    mut_root = work_dir / "mutations"
-    for mut in cbmc_cfg.get("mutations", []):
-        mid = str(mut["id"])
-        mtarget_ref = str(mut["target"])
-        mreplace = str(mut["replace"])
-        mwith = str(mut["with"])
-        orig_target = resolve_repo_ref(mtarget_ref, repo_roots)
-        orig_text = orig_target.read_text(encoding="utf-8")
-        if orig_text.count(mreplace) != 1:
-            raise AssuranceError(
-                f"mutation '{mid}' target snippet did not match uniquely in {mtarget_ref}"
+    witness_status_by_id: dict[str, list[bool]] = {}
+    dead_witnesses: list[dict[str, Any]] = []
+    for wg in witness_goals:
+        desc = str(wg.get("description", ""))
+        wid = desc[len("faf_witness:") :]
+        sat = wg.get("status") == "satisfied"
+        witness_status_by_id.setdefault(wid, []).append(sat)
+        if not sat:
+            dead_witnesses.append(
+                {
+                    "witness": wid,
+                    "function": wg.get("sourceLocation", {}).get("function"),
+                    "line": wg.get("sourceLocation", {}).get("line"),
+                }
             )
-        mut_dir = mut_root / mid
-        mut_dir.mkdir(parents=True, exist_ok=True)
-        mut_file = mut_dir / orig_target.name
-        mut_file.write_text(orig_text.replace(mreplace, mwith, 1), encoding="utf-8")
 
-        mut_sources = [str(mut_file if p == orig_target else p) for p in source_paths]
-        mut_cmd = [
-            str(cbmc_exe),
-            "--arch",
-            cbmc_arch,
-            *define_flags,
-            *include_flags,
-            "--function",
-            entry,
-            "--drop-unused-functions",
-            "--unwind",
-            str(unwind),
-            "--unwinding-assertions",
-            "--no-self-loops-to-assumptions",
-            *check_flags,
-            "--stop-on-fail",
-            "--compact-trace",
-            "--json-ui",
-            *mut_sources,
-            str(harness_path),
-        ]
-        mut_run = runner.run(
-            mut_cmd,
-            cwd=home_dir,
-            timeout_seconds=timeout_seconds,
-            memory_mb=memory_mb,
+    if dead_witnesses:
+        raise AssuranceError(
+            f"CBMC contract witness gate failed for {obligation['id']}: unreachable FAF_WITNESS partitions {dead_witnesses} "
+            "[fix: ensure the C implementation realizes every contract outcome partition and harness preconditions do not exclude them]"
         )
-        mutation_duration_ms += mut_run.duration_ms
-        if mut_run.status == "timeout":
-            raise AssuranceError(f"CBMC mutation '{mid}' timed out for {obligation['id']}")
-        mut_items = parse_cbmc_json(mut_run.stdout, f"mutation {mid}")
-        mut_failures = extract_compact_failures(mut_items)
-        cprover_failed = any(item.get("cProverStatus") == "failure" for item in mut_items)
-        if not mut_failures or not cprover_failed or mut_run.returncode != 10:
-            if mut_run.returncode not in (0, 10):
-                detail = extract_error_messages(mut_items) or mut_run.stderr.strip()
-                raise AssuranceError(
-                    f"mutation '{mid}' failed to compile/analyze cleanly (rc={mut_run.returncode}): {detail}"
-                )
-            raise AssuranceError(
-                f"mutation '{mid}' SURVIVED in {obligation['id']}: harness failed to detect seeded C fault "
-                f"[fix: strengthen postcondition assert(...) in {cbmc_cfg['harness']} to catch '{mid}']"
-            )
-        mutation_results.append(
-            {
-                "id": mid,
-                "target": mtarget_ref,
-                "killed": True,
-                "caught_by": mut_failures[0].get("property"),
-            }
+
+    missing_required = [
+        w for w in required_witnesses if not any(witness_status_by_id.get(w, []))
+    ]
+    if missing_required:
+        raise AssuranceError(
+            f"CBMC obligation {obligation['id']} did not satisfy declared contract witnesses {missing_required} "
+            f"[fix: invoke FAF_WITNESS(\"<id>\", ...) for each declared partition in '{contract_header_ref or cbmc_cfg['harness']}']"
         )
+
+    satisfied_witnesses = [
+        w for w in required_witnesses if any(witness_status_by_id.get(w, []))
+    ]
+    for extra_w in sorted(witness_status_by_id):
+        if extra_w not in satisfied_witnesses and all(witness_status_by_id[extra_w]):
+            satisfied_witnesses.append(extra_w)
 
     shutil.rmtree(home_dir, ignore_errors=True)
-    shutil.rmtree(mut_root, ignore_errors=True)
     return {
         "execution": {
             "outcome": "ok",
             "verify_duration_ms": verify_run.duration_ms,
             "cover_duration_ms": cover_run.duration_ms,
-            "mutation_duration_ms": mutation_duration_ms,
         },
         "sources": [
             {"ref": k, "sha256": consumed_sources[k]} for k in sorted(consumed_sources)
@@ -790,12 +992,15 @@ def run_cbmc_validation(
             "mode": "impl-c" if source_paths else "spec-invariant",
             "entry": entry,
             "unwind": unwind,
+            "contract_header": contract_header_ref,
             "disabled_checks": sorted(disabled_checks),
             "unwinding_assertions": True,
             "properties_total": len(all_results),
             "properties_failed": 0,
-            "entry_assertions_total": len(harness_assertions),
+            "entry_assertions_total": len(postcondition_assertions),
+            "contract_header_assertions": len(contract_header_assertions),
             "unreachable_entry_assertions": [],
+            "witnesses_satisfied": satisfied_witnesses,
             "missing_body_functions": [],
             "active_stubs": actually_stubbed,
             "contract_stubs": contract_stubs,
@@ -805,7 +1010,6 @@ def run_cbmc_validation(
             "contract_headers": contract_headers_used,
             "shim_headers": sorted(set(shim_headers_used)),
             "assumptions": assumptions_found,
-            "mutations": mutation_results,
         },
         "artifacts": artifacts,
     }

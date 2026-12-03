@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "faf"
-version = "8.0.0"
-description = "Formal Assurance Framework 8: sealed contracts and bounded-C grounding"
+version = "9.0.0"
+description = "Formal Assurance Framework: C-native Assume-Guarantee contracts, stateless refactoring equivalence, and Isabelle2025-2 formal assurance"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }

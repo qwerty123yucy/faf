@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from . import SCHEMA_VERSION
+from . import QUALIFIED_ISABELLE_VERSION, SCHEMA_VERSION
 from .errors import AssuranceError, Problems
 from .schema import SHA256, check_schema, load_toml, text, unknown
 from .schema_json import canonical_sha256, file_sha256
@@ -35,6 +35,15 @@ def _probe_command_version(executable: Path, *args: str) -> str:
         )
     first_line = (proc.stdout.strip() or proc.stderr.strip()).splitlines()
     return first_line[0].strip() if first_line else ""
+
+
+def _check_qualified_isabelle_version(isa_ver: str) -> None:
+    if isa_ver != QUALIFIED_ISABELLE_VERSION and not isa_ver.startswith(
+        f"{QUALIFIED_ISABELLE_VERSION}:"
+    ):
+        raise AssuranceError(
+            f"unsupported Isabelle version '{isa_ver}'; FAF requires '{QUALIFIED_ISABELLE_VERSION}'"
+        )
 
 
 def measure_cbmc_policy(
@@ -81,7 +90,7 @@ def measure_isabelle_policy(
     if not exe.is_file():
         raise AssuranceError(f"not an Isabelle distribution (missing bin/isabelle): {root}")
     isa_ver = _probe_command_version(exe, "version")
-    # Hash bin/isabelle + etc/settings/components if present (fast O(1) identity without 30k-file double walk)
+    _check_qualified_isabelle_version(isa_ver)
     key_files: dict[str, str] = {"bin/isabelle": file_sha256(exe)}
     for rel in ("etc/components", "etc/settings", "ROOTS"):
         candidate = root / rel
@@ -177,6 +186,7 @@ def load_trust_policy(path: Path, problems: Problems) -> dict[str, Any]:
         if problems.ok:
             root = Path(str(doc["toolchain_root"])).resolve()
             try:
+                _check_qualified_isabelle_version(str(doc["toolchain_version"]))
                 measured = measure_isabelle_policy(
                     isabelle_root=root,
                     policy_id=str(doc["id"]),

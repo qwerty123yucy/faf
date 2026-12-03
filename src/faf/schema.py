@@ -11,7 +11,7 @@ from . import SCHEMA_VERSION
 from .errors import Problems
 
 ID = re.compile(r"[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*\Z")
-LOWER_ID = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*\Z")
+LOWER_ID = re.compile(r"[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*\Z")
 ISABELLE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_.'-]*\Z")
 QUALIFIED_FACT = re.compile(r"[A-Za-z][A-Za-z0-9_.'-]*\.[A-Za-z][A-Za-z0-9_.'-]*\Z")
 C_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
