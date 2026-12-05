@@ -1017,6 +1017,7 @@ def run_cbmc_validation(
             cbmc_object_bits(cbmc_arch),
             "--sat-solver",
             "cadical",
+            "--slice-formula",
             *define_flags,
             *include_flags,
             "--function",
@@ -1036,9 +1037,24 @@ def run_cbmc_validation(
             timeout_seconds=timeout_seconds,
             memory_mb=eff_memory_mb,
         )
-        if c_run.status != "completed":
+        if c_run.status == "timeout":
             raise AssuranceError(
-                f"CBMC reachability check (--cover assertion) failed for {obligation['id']} (entry '{ep}')"
+                f"CBMC reachability check (--cover assertion) timed out after {timeout_seconds}s for {obligation['id']} (entry '{ep}') "
+                "[fix: pass --timeout <seconds>, split large scenarios via entries = [...], or tighten loop bounds via unwindset]"
+            )
+        if c_run.status != "completed":
+            c_err_items: list[dict[str, Any]] = []
+            try:
+                c_err_items = parse_cbmc_json(c_run.stdout, "coverage error")
+            except AssuranceError:
+                pass
+            c_detail = (
+                extract_error_messages(c_err_items)
+                or c_run.stderr.strip()
+                or f"exit {c_run.returncode}"
+            )
+            raise AssuranceError(
+                f"CBMC reachability check (--cover assertion) failed for {obligation['id']} (entry '{ep}'): {c_detail[:300]}"
             )
         c_items = parse_cbmc_json(c_run.stdout, f"coverage ({ep})")
         ep_goals = [

@@ -392,6 +392,7 @@ def run_c_equivalence(
             cbmc_object_bits(cbmc_arch),
             "--sat-solver",
             "cadical",
+            "--slice-formula",
             *define_flags,
             *include_flags,
             "--function",
@@ -417,8 +418,18 @@ def run_c_equivalence(
                 "[fix: split large equivalence harnesses into focused per-function entries (--entry fn1 --entry fn2)]"
             )
         if cover_run.status != "completed":
+            c_err_items: list[dict[str, Any]] = []
+            try:
+                c_err_items = parse_cbmc_json(cover_run.stdout, "equivalence coverage error")
+            except AssuranceError:
+                pass
+            c_detail = (
+                extract_error_messages(c_err_items)
+                or cover_run.stderr.strip()
+                or f"exit {cover_run.returncode}"
+            )
             raise AssuranceError(
-                f"CBMC equivalence reachability check (--cover assertion) failed on '{cur_entry}'"
+                f"CBMC equivalence reachability check (--cover assertion) failed on '{cur_entry}': {c_detail[:300]}"
             )
         cover_items = parse_cbmc_json(cover_run.stdout, "equivalence coverage")
         harness_goals = [
