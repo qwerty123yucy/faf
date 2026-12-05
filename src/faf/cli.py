@@ -55,7 +55,7 @@ def _worker_pool_budget(threads_override: int | None = None) -> int:
         if (threads_override is not None and threads_override >= 1)
         else 4
     )
-    return bounded_worker_count(req, req, per_worker_mb=4096)
+    return bounded_worker_count(req, req, per_worker_mb=6144)
 
 
 def _emit_problems(problems: Problems, as_json: bool = False) -> int:

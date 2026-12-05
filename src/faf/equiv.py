@@ -206,7 +206,7 @@ def run_c_equivalence(
 
     eff_memory_mb = memory_mb if memory_mb is not None else DEFAULT_CBMC_MEMORY_MB
     multi_entry = len(entry_list) > 1
-    max_workers = bounded_worker_count(4, len(entry_list), per_worker_mb=4096)
+    max_workers = bounded_worker_count(4, len(entry_list), per_worker_mb=6144)
 
     def _run_equiv_entry(item: tuple[int, str]) -> tuple[list[str], list[str], int, int, int, int]:
         idx, cur_entry = item

@@ -65,7 +65,7 @@ def build_cbmc_check_flags(disable_checks: set[str]) -> list[str]:
     return flags
 
 
-DEFAULT_CBMC_MEMORY_MB = 8192
+DEFAULT_CBMC_MEMORY_MB = 12288
 
 
 def cbmc_object_bits(cbmc_arch: str) -> str:
@@ -675,7 +675,7 @@ def run_cbmc_validation(
         source_defined = {str(fn["name"]) for fn in src_funcs if fn.get("isBodyAvailable")}
         source_missing = {str(fn["name"]) for fn in src_funcs if not fn.get("isBodyAvailable")}
 
-    max_workers = bounded_worker_count(worker_budget, len(entry_list), per_worker_mb=4096)
+    max_workers = bounded_worker_count(worker_budget, len(entry_list), per_worker_mb=6144)
 
     def _scan_entry_symbols(item: tuple[int, str]) -> tuple[str, set[str], set[str]]:
         idx, ep = item
