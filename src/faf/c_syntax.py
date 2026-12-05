@@ -388,10 +388,26 @@ _NON_DECL_KEYWORDS = C_KEYWORDS | {
 }
 
 
+def _split_top_level_commas(text: str) -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    for idx, ch in enumerate(text):
+        if ch in "([":
+            depth += 1
+        elif ch in ")]" and depth > 0:
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append(text[start:idx])
+            start = idx + 1
+    parts.append(text[start:])
+    return parts
+
+
 def _extract_local_vars(args_str: str, body_clean: str) -> set[str]:
     """Extract value/pointer parameter names and non-static local variable names in a C function."""
     locals_set: set[str] = set()
-    for raw_param in args_str.split(","):
+    for raw_param in _split_top_level_commas(args_str):
         p_no_arr = re.sub(r"\[[^\]]*\]", " ", raw_param).strip()
         if not p_no_arr or p_no_arr in {"void", "..."}:
             continue
@@ -399,38 +415,50 @@ def _extract_local_vars(args_str: str, body_clean: str) -> set[str]:
         if idents and idents[-1] not in C_KEYWORDS:
             locals_set.add(idents[-1])
 
-    # Scan simple local declarations (e.g., `u32 i;`, `const struct dlist *cur = ...;`, `for (int i = 0; ...)`)
+    # Scan local declarations (`u32 i;`, `unsigned acc = 0, bit = 0;`, `const struct dlist *cur = ...;`, `for (int i = 0; ...)`)
     decl_stmt_re = re.compile(
-        r"(?:^|[;{}])\s*([A-Za-z_][A-Za-z0-9_\s\*]*?)\s*;|\bfor\s*\(\s*([A-Za-z_][A-Za-z0-9_\s\*=]*?)\s*;"
+        r"(?:^|[;{}])\s*([A-Za-z_][^;{}]*?)\s*;|\bfor\s*\(\s*([A-Za-z_][^;{}]*?)\s*;"
     )
     for m in decl_stmt_re.finditer(body_clean):
         chunk = (m.group(1) or m.group(2) or "").strip()
         if not chunk:
             continue
-        # Strip optional `= initializer` for declaration analysis
-        lhs_decl = chunk.split("=", 1)[0].strip()
-        tokens = re.findall(r"[A-Za-z_][A-Za-z0-9_]*|\*", lhs_decl)
+        declarators = _split_top_level_commas(chunk)
+        first_lhs = declarators[0].split("=", 1)[0].strip()
+        if not first_lhs or not re.fullmatch(r"[A-Za-z0-9_\s\*\[\]]+", first_lhs):
+            continue
+        first_lhs_no_arr = re.sub(r"\[[^\]]*\]", " ", first_lhs).strip()
+        tokens = re.findall(r"[A-Za-z_][A-Za-z0-9_]*|\*", first_lhs_no_arr)
         if len(tokens) < 2:
             continue
         if any(t in _NON_DECL_KEYWORDS for t in tokens):
             continue
-        # Must begin with a type token (not followed immediately by binary `*` on an existing local)
         first_ident = tokens[0]
         if first_ident in locals_set:
             continue
-        # Extract declared variable identifier(s) across comma-separated declarators
-        for part in chunk.split(","):
-            part_lhs = re.sub(r"\[[^\]]*\]", " ", part.split("=", 1)[0]).strip()
-            p_idents = [
+        for decl_idx, part in enumerate(declarators):
+            raw_lhs = part.split("=", 1)[0].strip()
+            if not raw_lhs or not re.fullmatch(r"[A-Za-z0-9_\s\*\[\]]+", raw_lhs):
+                if decl_idx == 0:
+                    break
+                continue
+            part_lhs = re.sub(r"\[[^\]]*\]", " ", raw_lhs).strip()
+            all_idents = [
                 t
                 for t in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", part_lhs)
-                if t not in _TYPE_MODIFIERS and t not in C_KEYWORDS
+                if t not in C_KEYWORDS
             ]
-            if p_idents:
-                # In the first declarator, require at least type + varname
-                if part is chunk.split(",")[0] and len(p_idents) < 2:
-                    continue
-                locals_set.add(p_idents[-1])
+            var_idents = [t for t in all_idents if t not in _TYPE_MODIFIERS]
+            if decl_idx == 0:
+                if (
+                    len(all_idents) < 2
+                    or not var_idents
+                    or all_idents[-1] in _TYPE_MODIFIERS
+                ):
+                    break
+            elif not var_idents or all_idents[-1] in _TYPE_MODIFIERS:
+                continue
+            locals_set.add(var_idents[-1])
     return locals_set
 
 
@@ -459,12 +487,13 @@ def _is_pure_static_body(args_str: str, body_clean: str) -> tuple[bool, set[str]
     # Every = / op= must either initialize a local declaration or assign to a bare local variable
     for m in _ASSIGN_OP_RE.finditer(body_clean):
         eq_pos = m.start()
-        # Find start of enclosing clause/statement
+        # Find start of enclosing clause/statement/declarator
         clause_start = max(
             body_clean.rfind(";", 0, eq_pos),
             body_clean.rfind("{", 0, eq_pos),
             body_clean.rfind("}", 0, eq_pos),
             body_clean.rfind("(", 0, eq_pos),
+            body_clean.rfind(",", 0, eq_pos),
             -1,
         ) + 1
         lhs = body_clean[clause_start:eq_pos].strip()

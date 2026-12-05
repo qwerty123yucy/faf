@@ -478,6 +478,28 @@ end
         self.assertTrue(any("sorry" in e for e in scoped_isa.problems.errors))
         self.assertFalse(any("bump" in e for e in scoped_isa.problems.errors))
 
+    def test_pure_static_helper_modifier_only_locals_and_comma_expr_rejection(self) -> None:
+        from faf.c_syntax import extract_pure_static_functions
+
+        src = self.ws.proof.parent / "helpers.c"
+        src.write_text(
+            "int g_sink;\n"
+            "static int count_bits(unsigned long mask) {\n"
+            "    unsigned acc = 0, bit = 0;\n"
+            "    while (bit < 8U) { acc += (unsigned)((mask >> bit) & 1UL); bit++; }\n"
+            "    return (int)acc;\n"
+            "}\n"
+            "static int sneaky_comma(int x) {\n"
+            "    x, g_sink;\n"
+            "    g_sink = 1;\n"
+            "    return x;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        pure = extract_pure_static_functions(src)
+        self.assertIn("count_bits", pure)
+        self.assertNotIn("sneaky_comma", pure)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -44,6 +44,7 @@ from .workspace import (
     inspect_repositories,
     materialize_needed_repositories,
     parse_repo_bindings,
+    resolve_workspace_and_project_root,
 )
 
 DEV_NOTICE = "development run only; no release contract, receipt, or bundle emitted"
@@ -94,11 +95,13 @@ def _prepare_working_project(
     target_obligation: str | None = None,
 ) -> tuple[AssuranceProject | None, dict[str, Any], Problems]:
     problems = Problems()
-    project_root = args.project_root.resolve()
+    project_root, ws_file = resolve_workspace_and_project_root(
+        args.project_root, args.workspace
+    )
     slots = load_project_slots(project_root, problems)
     if not problems.ok:
         return None, {}, problems
-    bindings = parse_repo_bindings(project_root, args.repo, args.workspace, problems)
+    bindings = parse_repo_bindings(project_root, args.repo, ws_file, problems)
     states = inspect_repositories(
         slots, bindings, problems, require_clean=require_clean, require_all_bound=True
     )
@@ -174,9 +177,11 @@ def command_run(args: argparse.Namespace) -> int:
     if project is None or not problems.ok:
         return _emit_problems(problems, as_json=args.json)
 
-    if args.logs is not None and args.logs.resolve().exists():
-        problems.error(f"--logs directory already exists: {args.logs}")
-        return _emit_problems(problems, as_json=args.json)
+    if args.logs is not None:
+        logs_dir = args.logs.resolve()
+        if logs_dir.exists() and (not logs_dir.is_dir() or any(logs_dir.iterdir())):
+            problems.error(f"--logs directory already exists and is not empty: {args.logs}")
+            return _emit_problems(problems, as_json=args.json)
 
     entry_filter: list[str] = [
         tok.strip()
@@ -246,7 +251,7 @@ def command_run(args: argparse.Namespace) -> int:
         if isa_pol is not None and "toolchain_root" in isa_pol:
             dev_cache_id = canonical_sha256(
                 {
-                    "project_root": str(args.project_root.resolve()),
+                    "project_root": str(project.root),
                     "toolchain_root": str(Path(isa_pol["toolchain_root"]).resolve()),
                 }
             )[:16]
@@ -402,10 +407,11 @@ def command_run(args: argparse.Namespace) -> int:
                     if ev.get("partial_slice")
                     else ""
                 )
+                prop_cnt = ev.get("properties_total", 0)
                 print(
                     f"{item['obligation']} [{mode_tag}:{item['status']}]: ok "
                     f"(verify {exec_info['verify_duration_ms']} ms, cover {exec_info['cover_duration_ms']} ms, "
-                    f"witnesses {wit_cnt} satisfied){slice_note}{open_note}"
+                    f"properties {prop_cnt}, witnesses {wit_cnt} satisfied){slice_note}{open_note}"
                 )
             else:
                 print(
@@ -509,9 +515,11 @@ def command_equiv(args: argparse.Namespace) -> int:
 def command_release(args: argparse.Namespace) -> int:
     problems = Problems()
     policies = _load_policies(args.trust, problems)
-    project_root = args.project_root.resolve()
+    project_root, ws_file = resolve_workspace_and_project_root(
+        args.project_root, args.workspace
+    )
     slots = load_project_slots(project_root, problems)
-    bindings = parse_repo_bindings(project_root, args.repo, args.workspace, problems)
+    bindings = parse_repo_bindings(project_root, args.repo, ws_file, problems)
     states = inspect_repositories(
         slots, bindings, problems, require_clean=True, require_all_bound=True
     )
@@ -732,7 +740,7 @@ def command_measure_isabelle(args: argparse.Namespace) -> int:
 
 
 def _add_workspace_args(sub: argparse.ArgumentParser) -> None:
-    sub.add_argument("--project-root", type=Path, default=Path.cwd())
+    sub.add_argument("--project-root", type=Path, default=None)
     sub.add_argument(
         "--repo",
         action="append",

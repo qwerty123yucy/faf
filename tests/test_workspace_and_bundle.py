@@ -151,6 +151,33 @@ class WorkspaceAndBundleTests(unittest.TestCase):
             self.assertFalse(p_bad.ok)
             self.assertTrue(any(expected_sub in e for e in p_bad.errors), p_bad.errors)
 
+    def test_workspace_resolves_project_root_when_omitted(self) -> None:
+        from faf.cli import main
+        from faf.workspace import resolve_workspace_and_project_root
+
+        ws_parent = self.ws.proof.parent
+        ws_toml = ws_parent / "faf-workspace.toml"
+        ws_toml.write_text(
+            "schema_version = 1\n\n"
+            '[[repositories]]\nid = "proof"\npath = "proof"\n\n'
+            '[[repositories]]\nid = "impl"\npath = "impl"\n',
+            encoding="utf-8",
+        )
+        proj_from_cwd, ws_from_cwd = resolve_workspace_and_project_root(
+            None, None, cwd=ws_parent
+        )
+        self.assertEqual(proj_from_cwd, self.ws.proof.resolve())
+        self.assertEqual(ws_from_cwd, ws_toml.resolve())
+
+        proj_from_flag, ws_from_flag = resolve_workspace_and_project_root(
+            None, ws_toml, cwd=self.ws.impl
+        )
+        self.assertEqual(proj_from_flag, self.ws.proof.resolve())
+        self.assertEqual(ws_from_flag, ws_toml.resolve())
+
+        rc = main(["check", "--workspace", str(ws_toml)])
+        self.assertEqual(rc, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

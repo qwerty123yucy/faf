@@ -73,6 +73,49 @@ def ref_for_resolved(path: Path, repo_roots: dict[str, Path]) -> str | None:
     return f"{ident}:{resolved.relative_to(root).as_posix()}"
 
 
+def _proof_root_from_workspace(ws_path: Path) -> Path | None:
+    probs = Problems()
+    doc = load_toml(ws_path, probs, f"workspace {ws_path}")
+    if not probs.ok or not isinstance(doc, dict):
+        return None
+    entries = doc.get("repositories")
+    if not isinstance(entries, list):
+        return None
+    for entry in entries:
+        if isinstance(entry, dict) and entry.get("id") == "proof":
+            raw_path = entry.get("path")
+            if isinstance(raw_path, str) and raw_path.strip():
+                return (ws_path.parent / raw_path.strip()).resolve()
+    return None
+
+
+def resolve_workspace_and_project_root(
+    project_root: Path | None,
+    workspace_file: Path | None,
+    *,
+    cwd: Path | None = None,
+) -> tuple[Path, Path | None]:
+    """Resolve (project_root, workspace_file) when --project-root or --workspace is omitted."""
+    base_cwd = (cwd or Path.cwd()).resolve()
+    ws_resolved = workspace_file.resolve() if workspace_file is not None else None
+    if project_root is not None:
+        return project_root.resolve(), ws_resolved
+    if ws_resolved is not None and ws_resolved.is_file():
+        inferred = _proof_root_from_workspace(ws_resolved)
+        if inferred is not None:
+            return inferred, ws_resolved
+        return base_cwd, ws_resolved
+    if (base_cwd / "assurance" / "project.toml").is_file():
+        return base_cwd, None
+    cwd_ws = base_cwd / "faf-workspace.toml"
+    if cwd_ws.is_file():
+        inferred = _proof_root_from_workspace(cwd_ws)
+        if inferred is not None:
+            return inferred, cwd_ws
+        return base_cwd, cwd_ws
+    return base_cwd, None
+
+
 def parse_repo_bindings(
     project_root: Path,
     cli_repos: list[str],
