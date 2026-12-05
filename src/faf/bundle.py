@@ -240,10 +240,16 @@ def _verify_cbmc_evidence(
 ) -> None:
     cbmc_cfg = obl.get("cbmc", {})
     status = obl.get("status")
+    if evidence.get("partial_slice"):
+        problems.error(f"CBMC receipt {oid} was produced from a partial --entry slice")
     if evidence.get("entry") != cbmc_cfg.get("entry"):
         problems.error(f"CBMC receipt {oid} entry function mismatch")
+    if evidence.get("entries") != cbmc_cfg.get("entries"):
+        problems.error(f"CBMC receipt {oid} entries list mismatch")
     if evidence.get("unwind") != cbmc_cfg.get("unwind"):
         problems.error(f"CBMC receipt {oid} unwind bound mismatch")
+    if evidence.get("unwindset", []) != cbmc_cfg.get("unwindset", []):
+        problems.error(f"CBMC receipt {oid} unwindset mismatch")
     expected_chdr = cbmc_cfg.get("contract_header")
     if evidence.get("contract_header") != expected_chdr:
         problems.error(f"CBMC receipt {oid} contract_header mismatch")

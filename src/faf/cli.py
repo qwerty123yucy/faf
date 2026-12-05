@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 import shutil
+import signal
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -22,8 +26,12 @@ from .bundle import (
 from .cbmc_adapter import run_cbmc_receipt, run_cbmc_validation
 from .equiv import run_c_equivalence
 from .errors import AssuranceError, Problems
-from .isabelle_adapter import run_isabelle_receipt, run_isabelle_validation
+from .isabelle_adapter import (
+    run_isabelle_receipt_batch,
+    run_isabelle_validation_batch,
+)
 from .model import CBMC_CHECKS, AssuranceProject, load_project_slots
+from .runner import bounded_worker_count
 from .schema_json import canonical_sha256, write_canonical_json
 from .trust import (
     auto_dev_policies,
@@ -39,6 +47,15 @@ from .workspace import (
 )
 
 DEV_NOTICE = "development run only; no release contract, receipt, or bundle emitted"
+
+
+def _worker_pool_budget(threads_override: int | None = None) -> int:
+    req = (
+        min(4, threads_override)
+        if (threads_override is not None and threads_override >= 1)
+        else 4
+    )
+    return bounded_worker_count(req, req, per_worker_mb=4096)
 
 
 def _emit_problems(problems: Problems, as_json: bool = False) -> int:
@@ -74,6 +91,7 @@ def _prepare_working_project(
     args: argparse.Namespace,
     *,
     require_clean: bool,
+    target_obligation: str | None = None,
 ) -> tuple[AssuranceProject | None, dict[str, Any], Problems]:
     problems = Problems()
     project_root = args.project_root.resolve()
@@ -87,7 +105,9 @@ def _prepare_working_project(
     if not problems.ok:
         return None, states, problems
     roots = {rid: st.root for rid, st in states.items()}
-    project = AssuranceProject(project_root, roots)
+    project = AssuranceProject(
+        project_root, roots, target_obligation=target_obligation
+    )
     problems.extend(project.problems)
     return project, states, problems
 
@@ -148,12 +168,24 @@ def command_audit(args: argparse.Namespace) -> int:
 
 
 def command_run(args: argparse.Namespace) -> int:
-    project, states, problems = _prepare_working_project(args, require_clean=False)
+    project, states, problems = _prepare_working_project(
+        args, require_clean=False, target_obligation=args.obligation
+    )
     if project is None or not problems.ok:
         return _emit_problems(problems, as_json=args.json)
 
     if args.logs is not None and args.logs.resolve().exists():
         problems.error(f"--logs directory already exists: {args.logs}")
+        return _emit_problems(problems, as_json=args.json)
+
+    entry_filter: list[str] = [
+        tok.strip()
+        for raw in getattr(args, "entry", [])
+        for tok in raw.split(",")
+        if tok.strip()
+    ]
+    if entry_filter and args.obligation is None:
+        problems.error("--entry slice filter requires --obligation <ID>")
         return _emit_problems(problems, as_json=args.json)
 
     policies = (
@@ -164,18 +196,36 @@ def command_run(args: argparse.Namespace) -> int:
     if not problems.ok:
         return _emit_problems(problems, as_json=args.json)
 
-    if args.obligation is not None and args.obligation not in project.obligations:
-        problems.error(f"unknown obligation id: {args.obligation}")
-        return _emit_problems(problems, as_json=args.json)
-
-    candidates = [
-        obl
-        for obl in project.active_obligations(args.obligation)
-        if args.adapter is None or obl.adapter == args.adapter
-    ]
-    if not candidates:
-        problems.error("no active verified/refuted obligations matched selection")
-        return _emit_problems(problems, as_json=args.json)
+    if args.obligation is not None:
+        obl_target = project.obligations.get(args.obligation)
+        if obl_target is None:
+            problems.error(f"unknown obligation id: {args.obligation}")
+            return _emit_problems(problems, as_json=args.json)
+        if not obl_target.is_runnable_spec():
+            cfg_key = "cbmc" if obl_target.tier == "bounded-c" else "isabelle"
+            problems.error(
+                f"obligation '{obl_target.id}' (status='{obl_target.status}') lacks a complete "
+                f"adapter/[obligations.{cfg_key}] configuration"
+            )
+            return _emit_problems(problems, as_json=args.json)
+        if args.adapter is not None and obl_target.adapter != args.adapter:
+            problems.error(
+                f"obligation '{obl_target.id}' uses adapter '{obl_target.adapter}', not '{args.adapter}'"
+            )
+            return _emit_problems(problems, as_json=args.json)
+        if entry_filter and obl_target.adapter != "cbmc.v1":
+            problems.error("--entry slice filter is only supported for cbmc.v1 obligations")
+            return _emit_problems(problems, as_json=args.json)
+        candidates = [obl_target]
+    else:
+        candidates = [
+            obl
+            for obl in project.active_obligations(None)
+            if args.adapter is None or obl.adapter == args.adapter
+        ]
+        if not candidates:
+            problems.error("no active verified/refuted obligations matched selection")
+            return _emit_problems(problems, as_json=args.json)
 
     if not args.json:
         print(DEV_NOTICE, file=sys.stderr)
@@ -183,11 +233,86 @@ def command_run(args: argparse.Namespace) -> int:
     roots = {rid: st.root for rid, st in states.items()}
     assert project.profile is not None
     modules_model = project.modules_runtime_model()
+    session_roots_map = {
+        obl.isabelle.session: obl.isabelle.session_root
+        for obl in project.obligations.values()
+        if obl.isabelle is not None and obl.isabelle.session and obl.isabelle.session_root
+    }
 
     results_summary: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="faf-run-") as tmp:
         work_base = Path(tmp)
-        shared_isa_home = work_base / "_isabelle_home"
+        isa_pol = policies.get("isabelle.v1")
+        if isa_pol is not None and "toolchain_root" in isa_pol:
+            dev_cache_id = canonical_sha256(
+                {
+                    "project_root": str(args.project_root.resolve()),
+                    "toolchain_root": str(Path(isa_pol["toolchain_root"]).resolve()),
+                }
+            )[:16]
+            shared_isa_home = (
+                Path(tempfile.gettempdir()) / f"faf-isa-dev-{os.getuid()}-{dev_cache_id}"
+            )
+        else:
+            shared_isa_home = work_base / "_isabelle_home"
+        cbmc_obls = [
+            obl for obl in candidates if str(obl.adapter) == "cbmc.v1" and "cbmc.v1" in policies
+        ]
+        isa_obls = [
+            obl
+            for obl in candidates
+            if str(obl.adapter) == "isabelle.v1" and "isabelle.v1" in policies
+        ]
+
+        outcomes_by_id: dict[str, dict[str, Any]] = {}
+        if cbmc_obls:
+            total_budget = _worker_pool_budget(args.threads)
+            outer_w = min(total_budget, len(cbmc_obls))
+            inner_budget = max(1, total_budget // outer_w)
+
+            def _exec_cbmc(obl_item: Any) -> tuple[str, dict[str, Any]]:
+                obl_work = work_base / obl_item.id
+                try:
+                    res = run_cbmc_validation(
+                        obl_item.as_dict(),
+                        project.profile.arch,
+                        policies["cbmc.v1"],
+                        roots,
+                        obl_work,
+                        modules_model=modules_model,
+                        timeout_seconds=args.timeout or 300,
+                        memory_mb=args.memory_mb,
+                        worker_budget=inner_budget,
+                        entry_filter=entry_filter or None,
+                    )
+                    return obl_item.id, {"ok": True, "res": res}
+                except AssuranceError as exc:
+                    return obl_item.id, {"ok": False, "error": str(exc)}
+
+            with ThreadPoolExecutor(max_workers=outer_w) as pool:
+                for oid, outcome in pool.map(_exec_cbmc, cbmc_obls):
+                    outcomes_by_id[oid] = outcome
+
+        if isa_obls:
+            isa_res_map = run_isabelle_validation_batch(
+                [obl.as_dict() for obl in isa_obls],
+                modules_model,
+                policies["isabelle.v1"],
+                roots,
+                {obl.id: work_base / obl.id for obl in isa_obls},
+                shared_home_dir=shared_isa_home,
+                session_roots_map=session_roots_map,
+                timeout_seconds=args.timeout or 1800,
+                memory_mb=args.memory_mb,
+                threads=args.threads,
+                collect_errors=True,
+            )
+            for oid, res_or_err in isa_res_map.items():
+                if "error" in res_or_err:
+                    outcomes_by_id[oid] = {"ok": False, "error": res_or_err["error"]}
+                else:
+                    outcomes_by_id[oid] = {"ok": True, "res": res_or_err}
+
         for obl in candidates:
             adapter = str(obl.adapter)
             if adapter not in policies:
@@ -195,34 +320,24 @@ def command_run(args: argparse.Namespace) -> int:
                     f"obligation '{obl.id}' requires toolchain for '{adapter}', which is unavailable locally"
                 )
                 continue
-            obl_work = work_base / obl.id
-            obl_dict = obl.as_dict()
-            try:
-                if adapter == "cbmc.v1":
-                    res = run_cbmc_validation(
-                        obl_dict,
-                        project.profile.arch,
-                        policies[adapter],
-                        roots,
-                        obl_work,
-                        modules_model=modules_model,
-                        timeout_seconds=args.timeout or 300,
-                        memory_mb=args.memory_mb,
-                    )
-                elif adapter == "isabelle.v1":
-                    res = run_isabelle_validation(
-                        obl_dict,
-                        modules_model,
-                        policies[adapter],
-                        roots,
-                        obl_work,
-                        shared_home_dir=shared_isa_home,
-                        timeout_seconds=args.timeout or 1800,
-                        memory_mb=args.memory_mb,
-                        threads=args.threads,
-                    )
-                else:
-                    raise AssuranceError(f"unsupported adapter: {adapter}")
+            if adapter not in {"cbmc.v1", "isabelle.v1"}:
+                err_msg = f"unsupported adapter: {adapter}"
+                problems.error(f"{obl.id}: {err_msg}")
+                results_summary.append(
+                    {
+                        "obligation": obl.id,
+                        "adapter": adapter,
+                        "tier": obl.tier,
+                        "status": obl.status,
+                        "outcome": "failed",
+                        "error": err_msg,
+                    }
+                )
+                continue
+
+            outcome = outcomes_by_id[obl.id]
+            if outcome["ok"]:
+                res = outcome["res"]
                 results_summary.append(
                     {
                         "obligation": obl.id,
@@ -234,8 +349,8 @@ def command_run(args: argparse.Namespace) -> int:
                         "evidence": res["evidence"],
                     }
                 )
-            except AssuranceError as exc:
-                problems.error(f"{obl.id}: {exc}")
+            else:
+                problems.error(f"{obl.id}: {outcome['error']}")
                 results_summary.append(
                     {
                         "obligation": obl.id,
@@ -243,9 +358,10 @@ def command_run(args: argparse.Namespace) -> int:
                         "tier": obl.tier,
                         "status": obl.status,
                         "outcome": "failed",
-                        "error": str(exc),
+                        "error": outcome["error"],
                     }
                 )
+            obl_work = work_base / obl.id
             if args.logs is not None and (obl_work / "output").is_dir():
                 dest = args.logs.resolve() / obl.id
                 dest.parent.mkdir(parents=True, exist_ok=True)
@@ -270,19 +386,31 @@ def command_run(args: argparse.Namespace) -> int:
     for item in results_summary:
         if item["outcome"] == "passed":
             exec_info = item["execution"]
+            open_note = (
+                " [candidate check passed while status='open'; promote to status='verified' in "
+                "assurance/obligations.toml to include in batch faf run and faf release]"
+                if item["status"] == "open"
+                else ""
+            )
             if item["adapter"] == "cbmc.v1":
                 ev = item["evidence"]
                 wit_cnt = len(ev.get("witnesses_satisfied", []))
                 mode_tag = ev.get("mode", "impl-c")
+                slice_note = (
+                    f" [entry-slice run ({len(ev.get('entries', []))}/{ev.get('entries_total')} entries, "
+                    f"{wit_cnt}/{ev.get('witnesses_total')} witnesses); run without --entry to verify full obligation]"
+                    if ev.get("partial_slice")
+                    else ""
+                )
                 print(
                     f"{item['obligation']} [{mode_tag}:{item['status']}]: ok "
                     f"(verify {exec_info['verify_duration_ms']} ms, cover {exec_info['cover_duration_ms']} ms, "
-                    f"witnesses {wit_cnt} satisfied)"
+                    f"witnesses {wit_cnt} satisfied){slice_note}{open_note}"
                 )
             else:
                 print(
                     f"{item['obligation']} [{item['tier']}:{item['status']}]: ok "
-                    f"(build {exec_info['build_duration_ms']} ms, audit {exec_info['audit_duration_ms']} ms)"
+                    f"(build {exec_info['build_duration_ms']} ms, audit {exec_info['audit_duration_ms']} ms){open_note}"
                 )
     return _emit_problems(problems, as_json=False)
 
@@ -301,6 +429,12 @@ def command_equiv(args: argparse.Namespace) -> int:
     include_refs: list[str] = list(args.include)
     defines: list[str] = list(args.define)
     unwind = args.unwind
+    unwindset: list[str] = [
+        tok.strip()
+        for raw in args.unwindset
+        for tok in raw.split(",")
+        if tok.strip()
+    ]
     disable_checks: set[str] = set(args.disable_check)
 
     if args.from_obligation is not None:
@@ -323,6 +457,8 @@ def command_equiv(args: argparse.Namespace) -> int:
             defines = list(obl.cbmc.defines)
         if unwind is None:
             unwind = obl.cbmc.unwind
+        if not unwindset:
+            unwindset = list(obl.cbmc.unwindset)
         disable_checks |= set(obl.cbmc.disable_checks)
 
     if not source_ref:
@@ -342,10 +478,11 @@ def command_equiv(args: argparse.Namespace) -> int:
                 base_rev=args.base,
                 source_ref=source_ref,
                 harness_path=args.harness,
-                entry=args.entry,
+                entries=args.entry,
                 include_refs=include_refs,
                 defines=defines,
                 unwind=unwind or 4,
+                unwindset=unwindset,
                 disable_checks=disable_checks,
                 prefix=args.prefix,
                 work_dir=Path(tmp),
@@ -360,8 +497,9 @@ def command_equiv(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
     else:
+        entries_label = ",".join(res.get("entries", [res["entry"]]))
         print(
-            f"equiv {res['base']} vs worktree on {res['source']} ({res['entry']}): ok "
+            f"equiv {res['base']} vs worktree on {res['source']} ({entries_label}): ok "
             f"(verify {res['verify_duration_ms']} ms, cover {res['cover_duration_ms']} ms, "
             f"{len(res['renamed_symbols'])} symbols prefixed with '{res['prefix']}')"
         )
@@ -411,6 +549,11 @@ def command_release(args: argparse.Namespace) -> int:
             return _emit_problems(problems)
 
         modules_model = candidate_project.modules_runtime_model()
+        rel_session_roots_map = {
+            obl.isabelle.session: obl.isabelle.session_root
+            for obl in candidate_project.obligations.values()
+            if obl.isabelle is not None and obl.isabelle.session and obl.isabelle.session_root
+        }
         contract_env = wrap_envelope("faf.contract", contract_payload)
         contract_sha = contract_env["sha256"]
 
@@ -428,43 +571,66 @@ def command_release(args: argparse.Namespace) -> int:
             write_canonical_json(staging / "contract.json", contract_env)
             receipt_envs: list[dict[str, Any]] = []
             try:
-                for obl_dict in contract_payload["obligations"]:
-                    if obl_dict["status"] not in {"verified", "refuted"}:
-                        continue
-                    oid = obl_dict["id"]
-                    adapter = obl_dict["adapter"]
-                    obl_stage = staging / "work" / oid
-                    pub_tool = contract_payload["trust_policies"][adapter]
-                    if adapter == "cbmc.v1":
-                        r_env = run_cbmc_receipt(
+                active_dicts = [
+                    d
+                    for d in contract_payload["obligations"]
+                    if d["status"] in {"verified", "refuted"}
+                ]
+                for d in active_dicts:
+                    if d["adapter"] not in {"cbmc.v1", "isabelle.v1"}:
+                        raise AssuranceError(f"unsupported adapter: {d['adapter']}")
+
+                cbmc_dicts = [d for d in active_dicts if d["adapter"] == "cbmc.v1"]
+                isa_dicts = [d for d in active_dicts if d["adapter"] == "isabelle.v1"]
+                receipts_by_id: dict[str, dict[str, Any]] = {}
+
+                if cbmc_dicts:
+                    total_budget = _worker_pool_budget(args.threads)
+                    outer_w = min(total_budget, len(cbmc_dicts))
+                    inner_budget = max(1, total_budget // outer_w)
+
+                    def _exec_cbmc_receipt(obl_d: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+                        oid_local = obl_d["id"]
+                        r_local = run_cbmc_receipt(
                             contract_sha,
-                            obl_dict,
+                            obl_d,
                             contract_payload["profile"]["arch"],
-                            pub_tool,
-                            policies[adapter],
+                            contract_payload["trust_policies"]["cbmc.v1"],
+                            policies["cbmc.v1"],
                             snap_roots,
-                            obl_stage,
+                            staging / "work" / oid_local,
                             modules_model=modules_model,
                             timeout_seconds=args.timeout or 300,
                             memory_mb=args.memory_mb,
+                            worker_budget=inner_budget,
                         )
-                    elif adapter == "isabelle.v1":
-                        r_env = run_isabelle_receipt(
-                            contract_sha,
-                            obl_dict,
-                            modules_model,
-                            pub_tool,
-                            policies[adapter],
-                            snap_roots,
-                            obl_stage,
-                            shared_home_dir=staging / "work" / "_isabelle_home",
-                            timeout_seconds=args.timeout or 1800,
-                            memory_mb=args.memory_mb,
-                            threads=args.threads,
-                        )
-                    else:
-                        raise AssuranceError(f"unsupported adapter: {adapter}")
+                        return oid_local, r_local
 
+                    with ThreadPoolExecutor(max_workers=outer_w) as pool:
+                        for oid_done, r_env_done in pool.map(_exec_cbmc_receipt, cbmc_dicts):
+                            receipts_by_id[oid_done] = r_env_done
+
+                if isa_dicts:
+                    isa_receipts = run_isabelle_receipt_batch(
+                        contract_sha,
+                        isa_dicts,
+                        modules_model,
+                        contract_payload["trust_policies"]["isabelle.v1"],
+                        policies["isabelle.v1"],
+                        snap_roots,
+                        {d["id"]: staging / "work" / d["id"] for d in isa_dicts},
+                        shared_home_dir=staging / "work" / "_isabelle_home",
+                        session_roots_map=rel_session_roots_map,
+                        timeout_seconds=args.timeout or 1800,
+                        memory_mb=args.memory_mb,
+                        threads=args.threads,
+                    )
+                    receipts_by_id.update(isa_receipts)
+
+                for obl_dict in active_dicts:
+                    oid = obl_dict["id"]
+                    obl_stage = staging / "work" / oid
+                    r_env = receipts_by_id[oid]
                     out_src = obl_stage / "output"
                     out_dst = staging / "obligations" / oid
                     out_dst.parent.mkdir(parents=True, exist_ok=True)
@@ -616,6 +782,12 @@ def build_parser() -> argparse.ArgumentParser:
     _add_workspace_args(p_run)
     p_run.add_argument("--obligation", help="run a single obligation ID")
     p_run.add_argument(
+        "--entry",
+        action="append",
+        default=[],
+        help="run only specific CBMC entry slice(s) when --obligation is set",
+    )
+    p_run.add_argument(
         "--adapter", choices=["cbmc.v1", "isabelle.v1"], help="filter by adapter"
     )
     p_run.add_argument("--trust", type=Path, action="append", default=[])
@@ -641,12 +813,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_eq.add_argument("--source", help="target implementation file 'repo:path.c'")
     p_eq.add_argument("--harness", type=Path, required=True, help="equivalence C harness path")
-    p_eq.add_argument("--entry", required=True, help="harness entry function name")
+    p_eq.add_argument(
+        "--entry",
+        action="append",
+        required=True,
+        help="harness entry function name (repeatable to slice per function group)",
+    )
     p_eq.add_argument("--include", action="append", default=[], help="include dir 'repo:dir'")
     p_eq.add_argument(
         "--define", action="append", default=[], help="preprocessor macro KEY or KEY=VAL"
     )
     p_eq.add_argument("--unwind", type=int, help="loop unwind bound (default: 4 or inherited)")
+    p_eq.add_argument(
+        "--unwindset",
+        action="append",
+        default=[],
+        metavar="LOOP:BOUND",
+        help="per-loop unwind bound (repeatable or comma-separated, e.g. fn.0:3)",
+    )
     p_eq.add_argument(
         "--disable-check",
         action="append",
@@ -708,8 +892,18 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    return int(args.func(args))
+    prev_term = None
+    if threading.current_thread() is threading.main_thread() and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL:
+        def _handle_term(signum: int, _frame: Any) -> None:
+            raise SystemExit(128 + signum)
+
+        prev_term = signal.signal(signal.SIGTERM, _handle_term)
+    try:
+        args = build_parser().parse_args(argv)
+        return int(args.func(args))
+    finally:
+        if prev_term is not None:
+            signal.signal(signal.SIGTERM, prev_term)
 
 
 if __name__ == "__main__":

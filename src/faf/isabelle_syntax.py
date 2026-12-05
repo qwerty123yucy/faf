@@ -254,12 +254,20 @@ def is_base_isabelle_import(
     return False
 
 
-def resolve_local_import(imported: str, known_theories: set[str]) -> list[str]:
+def resolve_local_import(
+    imported: str,
+    known_theories: set[str],
+    local_sessions: set[str] | None = None,
+) -> list[str]:
     if imported in known_theories:
         return [imported]
     if "/" in imported:
         leaf = imported.rsplit("/", 1)[-1]
         if leaf in known_theories:
+            return [leaf]
+    if local_sessions and "." in imported and "/" not in imported:
+        sess_prefix, leaf = imported.split(".", 1)
+        if sess_prefix in local_sessions and leaf in known_theories:
             return [leaf]
     return []
 
@@ -271,12 +279,13 @@ def validate_isabelle_root(
     problems: Problems,
     *,
     trusted_sessions: set[str] | None = None,
-) -> None:
+    local_sessions: set[str] | None = None,
+) -> str | None:
     try:
         source = root_file.read_text(encoding="utf-8")
     except OSError as exc:
         problems.error(f"cannot read Isabelle ROOT {ref}: {exc}")
-        return
+        return None
     no_comments, _, lex_errs = scan_isabelle_outer(source)
     for err in lex_errs:
         problems.error(f"Isabelle ROOT {ref} has {err}")
@@ -287,6 +296,7 @@ def validate_isabelle_root(
         rf'\bsession\s+(?:"{re.escape(expected_session)}"|{re.escape(expected_session)})'
         r'(?:\s*\([^)]*\))?\s*=\s*(?:"([^"]+)"|([A-Za-z][A-Za-z0-9_.\'-]*))\s*\+'
     )
+    parent: str | None = None
     m = session_decl.search(no_comments)
     if not m:
         problems.error(
@@ -294,14 +304,20 @@ def validate_isabelle_root(
         )
     else:
         parent = m.group(1) or m.group(2)
-        allowed_parents = {"HOL", "Pure"} | (trusted_sessions or set())
-        if not (parent in allowed_parents or parent.startswith("HOL-")):
+        sibling_locals = (local_sessions or set()) - {expected_session}
+        allowed_parents = {"HOL", "Pure"} | (trusted_sessions or set()) | sibling_locals
+        if parent == expected_session:
+            problems.error(
+                f"Isabelle ROOT {ref} session '{expected_session}' must not inherit from itself"
+            )
+        elif not (parent in allowed_parents or parent.startswith("HOL-")):
             problems.error(
                 f"Isabelle ROOT {ref} session '{expected_session}' uses unpermitted parent session '{parent}' "
-                "[fix: use HOL / HOL-* or declare the external session in project.toml trusted_sessions]"
+                "[fix: use HOL / HOL-*, another declared project Isabelle session, or declare external session in project.toml trusted_sessions]"
             )
     if ".." in no_comments:
         problems.error(f"Isabelle ROOT {ref} must not reference parent '..' paths")
+    return parent
 
 
 def find_sealed_unfoldings(
@@ -319,7 +335,7 @@ def find_sealed_unfoldings(
             if fact_qualified in exported_facts:
                 continue
             pattern = re.compile(
-                rf"(?<![A-Za-z0-9_.'-])(?:{re.escape(provider_theory)}\.)?{re.escape(fact_short)}(?![A-Za-z0-9_'-])"
+                rf"(?<![A-Za-z0-9_.'-])(?:(?:[A-Za-z][A-Za-z0-9_'-]*\.)?{re.escape(provider_theory)}\.)?{re.escape(fact_short)}(?![A-Za-z0-9_'-])"
             )
             if pattern.search(consumer_command_stream):
                 violations.append(fact_qualified)

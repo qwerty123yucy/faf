@@ -1,4 +1,4 @@
-"""End-to-end real CBMC 6.6.0 + GCC integration and adversarial gate tests."""
+"""End-to-end real CBMC + GCC integration and negative boundary gate tests."""
 
 from __future__ import annotations
 
@@ -680,8 +680,232 @@ class CbmcIntegrationTests(unittest.TestCase):
             "check_priv_equiv",
         )
         self.assertEqual(ok_eq.returncode, 0, ok_eq.stderr + ok_eq.stdout)
+
+        # 3. Repeatable --entry slices per-function equivalence checks cleanly in one command
+        eq_multi = self.out_dir / "equiv_multi.c"
+        eq_multi.write_text(
+            "#define FAF_PRIV_RENAMED_LOCK 1\n"
+            '#include "faf_contract.h"\n'
+            '#include "counter_lock.h"\n'
+            "static uint32_t g_vcpu;\n"
+            "uint32_t platform_current_vcpu(void) { return g_vcpu; }\n"
+            "void platform_spin_acquire(void) {}\n"
+            "void platform_spin_release(void) {}\n"
+            "int faf_old_counter_lock_try_acquire(struct counter_lock *lk);\n"
+            "int faf_old_counter_lock_release(struct counter_lock *lk);\n"
+            "void equiv_acquire_slice(void) {\n"
+            "    g_vcpu = nondet_faf_u32();\n"
+            "    FAF_ASSUME(g_vcpu >= 1U);\n"
+            "    struct counter_lock pre = {nondet_faf_u32(), nondet_faf_u32()};\n"
+            "    FAF_ASSUME((pre.depth == 0U) == (pre.owner == 0U));\n"
+            "    struct counter_lock a = pre, b = pre;\n"
+            "    int r1 = faf_old_counter_lock_try_acquire(&a);\n"
+            "    int r2 = counter_lock_try_acquire(&b);\n"
+            '    FAF_CHECK("acq_eq", r1 == r2 && a.owner == b.owner && a.depth == b.depth);\n'
+            "}\n"
+            "void equiv_release_slice(void) {\n"
+            "    g_vcpu = nondet_faf_u32();\n"
+            "    FAF_ASSUME(g_vcpu >= 1U);\n"
+            "    struct counter_lock pre = {nondet_faf_u32(), nondet_faf_u32()};\n"
+            "    FAF_ASSUME((pre.depth == 0U) == (pre.owner == 0U));\n"
+            "    struct counter_lock a = pre, b = pre;\n"
+            "    int r1 = faf_old_counter_lock_release(&a);\n"
+            "    int r2 = counter_lock_release(&b);\n"
+            '    FAF_CHECK("rel_eq", r1 == r2 && a.owner == b.owner && a.depth == b.depth);\n'
+            "}\n",
+            encoding="utf-8",
+        )
+        ok_multi = self._run_cli(
+            "equiv",
+            "--project-root",
+            str(self.ws.proof),
+            "--repo",
+            f"impl={self.ws.impl}",
+            "--from-obligation",
+            "OBL-LOCK-BOUNDED-C",
+            "--harness",
+            str(eq_multi),
+            "--entry",
+            "equiv_acquire_slice",
+            "--entry",
+            "equiv_release_slice",
+        )
+        self.assertEqual(ok_multi.returncode, 0, ok_multi.stderr + ok_multi.stdout)
+        self.assertIn("equiv_acquire_slice,equiv_release_slice", ok_multi.stdout)
+
         hdr_p.write_text(orig_hdr, encoding="utf-8")
         src_p.write_text(orig_src, encoding="utf-8")
+
+    def test_targeted_run_executes_open_obligation_without_including_in_batch(self) -> None:
+        obl_path = self.ws.proof / "assurance" / "obligations.toml"
+        orig_obl = obl_path.read_text(encoding="utf-8")
+        try:
+            obl_path.write_text(
+                orig_obl.replace(
+                    'id = "OBL-TX-MGR-C"\nintents = ["INTENT-LOCK-SAFETY"]\nmodule = "tx"\ntier = "bounded-c"\nstatus = "verified"',
+                    'id = "OBL-TX-MGR-C"\nintents = ["INTENT-LOCK-SAFETY"]\nmodule = "tx"\ntier = "bounded-c"\nstatus = "open"\nblocker = "implementation"\nreason = "Candidate obligation under development"',
+                ),
+                encoding="utf-8",
+            )
+            # 1. Explicit --obligation OBL-TX-MGR-C executes the governed CBMC adapter even while status='open'
+            targeted = self._run_cli(
+                "run",
+                "--project-root",
+                str(self.ws.proof),
+                "--repo",
+                f"impl={self.ws.impl}",
+                "--obligation",
+                "OBL-TX-MGR-C",
+            )
+            self.assertEqual(targeted.returncode, 0, targeted.stderr + targeted.stdout)
+            self.assertIn("OBL-TX-MGR-C [impl-c:open]: ok", targeted.stdout)
+            self.assertIn("promote to status='verified'", targeted.stdout)
+
+            # 2. Batch `faf run --adapter cbmc.v1` only runs active verified/refuted obligations (OBL-LOCK-BOUNDED-C)
+            batch = self._run_cli(
+                "run",
+                "--project-root",
+                str(self.ws.proof),
+                "--repo",
+                f"impl={self.ws.impl}",
+                "--adapter",
+                "cbmc.v1",
+            )
+            self.assertEqual(batch.returncode, 0, batch.stderr + batch.stdout)
+            self.assertIn("OBL-LOCK-BOUNDED-C", batch.stdout)
+            self.assertNotIn("OBL-TX-MGR-C", batch.stdout)
+        finally:
+            obl_path.write_text(orig_obl, encoding="utf-8")
+
+    def test_multi_entry_cbmc_slices_preserve_governed_digest_and_aggregate_witnesses(self) -> None:
+        obl_path = self.ws.proof / "assurance" / "obligations.toml"
+        har_path = self.ws.proof / "harnesses" / "counter_lock_harness.c"
+        orig_obl = obl_path.read_text(encoding="utf-8")
+        orig_har = har_path.read_text(encoding="utf-8")
+        try:
+            har_path.write_text(
+                "#define FAF_PRIV_COUNTER_LOCK 1\n"
+                "#include <assert.h>\n"
+                "#include <stdint.h>\n"
+                '#include "lock_contract.h"\n'
+                "static uint32_t g_current_vcpu;\n"
+                "static int g_spin_held;\n"
+                "uint32_t platform_current_vcpu(void) { return g_current_vcpu; }\n"
+                "void platform_spin_acquire(void) { assert(g_spin_held == 0); g_spin_held = 1; }\n"
+                "void platform_spin_release(void) { assert(g_spin_held == 1); g_spin_held = 0; }\n"
+                "static void scen_acquire(void) {\n"
+                "    struct counter_lock lk = {nondet_faf_u32(), nondet_faf_u32()};\n"
+                "    g_current_vcpu = nondet_faf_u32();\n"
+                "    g_spin_held = 0;\n"
+                "    lock_spec_state_t pre = lock_spec_read(&lk);\n"
+                "    FAF_ASSUME(lock_spec_inv(pre));\n"
+                "    FAF_ASSUME(g_current_vcpu >= 1U);\n"
+                "    int rc = counter_lock_try_acquire(&lk);\n"
+                '    FAF_CHECK("spin_balanced_acq", g_spin_held == 0);\n'
+                "    lock_spec_state_t post = lock_spec_read(&lk);\n"
+                "    lock_contract_check_try_acquire(pre, g_current_vcpu, post, rc);\n"
+                "}\n"
+                "static void scen_release(void) {\n"
+                "    struct counter_lock lk = {nondet_faf_u32(), nondet_faf_u32()};\n"
+                "    g_current_vcpu = nondet_faf_u32();\n"
+                "    g_spin_held = 0;\n"
+                "    lock_spec_state_t pre = lock_spec_read(&lk);\n"
+                "    FAF_ASSUME(lock_spec_inv(pre));\n"
+                "    FAF_ASSUME(g_current_vcpu >= 1U);\n"
+                "    int rc = counter_lock_release(&lk);\n"
+                '    FAF_CHECK("spin_balanced_rel", g_spin_held == 0);\n'
+                "    lock_spec_state_t post = lock_spec_read(&lk);\n"
+                "    lock_contract_check_release(pre, g_current_vcpu, post, rc);\n"
+                "}\n"
+                "void verify_counter_lock(void) { scen_acquire(); scen_release(); }\n",
+                encoding="utf-8",
+            )
+            chk_before = self._run_cli(
+                "check",
+                "--project-root",
+                str(self.ws.proof),
+                "--repo",
+                f"impl={self.ws.impl}",
+                "--json",
+            )
+            self.assertEqual(chk_before.returncode, 0, chk_before.stderr + chk_before.stdout)
+            gov_before = json.loads(chk_before.stdout)["governed_sha256"]
+
+            obl_path.write_text(
+                orig_obl.replace(
+                    'entry = "verify_counter_lock"',
+                    'entries = ["scen_acquire", "scen_release"]',
+                ),
+                encoding="utf-8",
+            )
+            chk_after = self._run_cli(
+                "check",
+                "--project-root",
+                str(self.ws.proof),
+                "--repo",
+                f"impl={self.ws.impl}",
+                "--json",
+            )
+            self.assertEqual(chk_after.returncode, 0, chk_after.stderr + chk_after.stdout)
+            gov_after = json.loads(chk_after.stdout)["governed_sha256"]
+            self.assertEqual(gov_before, gov_after)
+
+            run_ok = self._run_cli(
+                "run",
+                "--project-root",
+                str(self.ws.proof),
+                "--repo",
+                f"impl={self.ws.impl}",
+                "--obligation",
+                "OBL-LOCK-BOUNDED-C",
+            )
+            self.assertEqual(run_ok.returncode, 0, run_ok.stderr + run_ok.stdout)
+            self.assertIn("witnesses 7 satisfied", run_ok.stdout)
+
+            # Single-slice `--entry scen_acquire` succeeds during incremental development even if `scen_release` is not yet written!
+            obl_path.write_text(
+                orig_obl.replace(
+                    'entry = "verify_counter_lock"',
+                    'entries = ["scen_acquire", "scen_unwritten_yet"]',
+                ),
+                encoding="utf-8",
+            )
+            run_slice = self._run_cli(
+                "run",
+                "--project-root",
+                str(self.ws.proof),
+                "--repo",
+                f"impl={self.ws.impl}",
+                "--obligation",
+                "OBL-LOCK-BOUNDED-C",
+                "--entry",
+                "scen_acquire",
+            )
+            self.assertEqual(run_slice.returncode, 0, run_slice.stderr + run_slice.stdout)
+            self.assertIn("entry-slice run (1/2 entries", run_slice.stdout)
+
+            # Omitting scen_release in full obligation run leaves release witnesses unsatisfied and must fail!
+            obl_path.write_text(
+                orig_obl.replace(
+                    'entry = "verify_counter_lock"',
+                    'entries = ["scen_acquire"]',
+                ),
+                encoding="utf-8",
+            )
+            run_missing = self._run_cli(
+                "run",
+                "--project-root",
+                str(self.ws.proof),
+                "--repo",
+                f"impl={self.ws.impl}",
+                "--obligation",
+                "OBL-LOCK-BOUNDED-C",
+            )
+            self.assertNotEqual(run_missing.returncode, 0)
+            self.assertIn("release_final", run_missing.stderr)
+        finally:
+            obl_path.write_text(orig_obl, encoding="utf-8")
+            har_path.write_text(orig_har, encoding="utf-8")
 
 
 if __name__ == "__main__":

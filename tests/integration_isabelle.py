@@ -171,7 +171,70 @@ def main() -> int:
                     raise AssertionError(f"unexpected kernel error: {exc}") from exc
             else:
                 raise AssertionError("kernel walk_boundary failed to catch indirect def unfolding!")
-            print("Isabelle2025-2 live negative checks (predicate swap + indirect kernel Proofterm def unfolding) passed.")
+
+            # Live test 3: Parameterized contract_predicate (`nat => bool`) accepts universal theorem
+            # and rejects constant specialization (`param_spec 0`) without SML crash!
+            tx_contract = ws.proof / "formal" / "Tx_Contract.thy"
+            tx_contract.write_text(
+                tx_contract.read_text(encoding="utf-8").replace(
+                    "end",
+                    'definition param_spec :: "nat \\<Rightarrow> bool" where\n'
+                    '  "param_spec n \\<equiv> (n \\<ge> 0)"\n\nend',
+                ),
+                encoding="utf-8",
+            )
+            obl_path = ws.proof / "assurance" / "obligations.toml"
+            obl_path.write_text(
+                obl_path.read_text(encoding="utf-8").replace(
+                    'contract_predicate = "Tx_Contract.tx_preserves_clean_release_spec"',
+                    'contract_predicate = "Tx_Contract.param_spec"',
+                ),
+                encoding="utf-8",
+            )
+            # 3a. Constant specialization `param_spec 0` must be REJECTED
+            tx_proof.write_text(
+                "theory Tx_Proof imports Tx_Contract begin\n"
+                'theorem tx_preserves_clean_release: "param_spec 0"\n'
+                "  by (simp add: param_spec_def)\nend\n",
+                encoding="utf-8",
+            )
+            bad_inst = _run_faf(
+                "run",
+                "--project-root",
+                str(ws.proof),
+                "--repo",
+                f"impl={ws.impl}",
+                "--obligation",
+                "OBL-TX-FORMAL",
+                "--trust",
+                str(isa_pol),
+            )
+            if bad_inst.returncode == 0 or "does not match governed" not in bad_inst.stderr:
+                raise AssertionError(
+                    f"expected constant specialization rejection, got rc={bad_inst.returncode} stderr={bad_inst.stderr}"
+                )
+
+            # 3b. Universal schematic `param_spec n` must PASS
+            tx_proof.write_text(
+                "theory Tx_Proof imports Tx_Contract begin\n"
+                'theorem tx_preserves_clean_release: "param_spec n"\n'
+                "  by (simp add: param_spec_def)\nend\n",
+                encoding="utf-8",
+            )
+            ok_univ = _run_faf(
+                "run",
+                "--project-root",
+                str(ws.proof),
+                "--repo",
+                f"impl={ws.impl}",
+                "--obligation",
+                "OBL-TX-FORMAL",
+                "--trust",
+                str(isa_pol),
+            )
+            if ok_univ.returncode != 0:
+                raise AssertionError(f"expected universal param_spec n to pass, got: {ok_univ.stderr}")
+            print("Isabelle2025-2 live checks (predicate swap, indirect kernel def unfolding, parameterized predicate) passed.")
     finally:
         ws.close()
     return 0

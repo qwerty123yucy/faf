@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import shlex
 import shutil
+import time
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +23,7 @@ from .c_syntax import (
     parse_cbmc_symbol_table_text,
 )
 from .errors import AssuranceError
-from .runner import ProcessRunner
+from .runner import ProcessRunner, bounded_worker_count
 from .schema_json import file_sha256
 from .workspace import ref_for_resolved, resolve_repo_ref
 
@@ -61,6 +63,13 @@ def build_cbmc_check_flags(disable_checks: set[str]) -> list[str]:
         else:
             flags.append(on_flag)
     return flags
+
+
+DEFAULT_CBMC_MEMORY_MB = 8192
+
+
+def cbmc_object_bits(cbmc_arch: str) -> str:
+    return "12" if cbmc_arch == "arm" else "16"
 
 
 def cbmc_arch_name(arch: str) -> str:
@@ -386,11 +395,34 @@ def run_cbmc_validation(
     modules_model: list[dict[str, Any]] | None = None,
     timeout_seconds: int = 300,
     memory_mb: int | None = None,
+    worker_budget: int = 4,
+    entry_filter: list[str] | None = None,
 ) -> dict[str, Any]:
+    eff_memory_mb = memory_mb if memory_mb is not None else DEFAULT_CBMC_MEMORY_MB
     cbmc_cfg = obligation["cbmc"]
     status_goal = obligation["status"]
-    entry = str(cbmc_cfg["entry"])
+    raw_entries = cbmc_cfg.get("entries")
+    full_entry_list = (
+        [str(x) for x in raw_entries]
+        if isinstance(raw_entries, list) and raw_entries
+        else [str(cbmc_cfg["entry"])]
+    )
+    if entry_filter:
+        unknown_eps = [ep for ep in entry_filter if ep not in full_entry_list]
+        if unknown_eps:
+            raise AssuranceError(
+                f"unknown --entry slice {unknown_eps} for {obligation['id']} "
+                f"(declared entries: {full_entry_list})"
+            )
+        entry_list = list(dict.fromkeys(entry_filter))
+    else:
+        entry_list = full_entry_list
+    is_partial_slice = bool(entry_filter) and set(entry_list) != set(full_entry_list)
+    entry = entry_list[0]
+    multi_entry = len(entry_list) > 1 or is_partial_slice
     unwind = int(cbmc_cfg["unwind"])
+    unwindset: list[str] = list(cbmc_cfg.get("unwindset", []))
+    unwindset_flags = ["--unwindset", ",".join(unwindset)] if unwindset else []
     declared_stubs = set(cbmc_cfg.get("stubs", []))
     disabled_checks = set(cbmc_cfg.get("disable_checks", []))
     contract_header_ref: str | None = cbmc_cfg.get("contract_header")
@@ -643,55 +675,72 @@ def run_cbmc_validation(
         source_defined = {str(fn["name"]) for fn in src_funcs if fn.get("isBodyAvailable")}
         source_missing = {str(fn["name"]) for fn in src_funcs if not fn.get("isBodyAvailable")}
 
-    comb_sym_cmd = [
-        str(cbmc_exe),
-        "--arch",
-        cbmc_arch,
-        *define_flags,
-        *include_flags,
-        "--function",
-        entry,
-        "--drop-unused-functions",
-        "--list-goto-functions",
-        "--json-ui",
-        *[str(p) for p in source_paths],
-        str(harness_path),
-    ]
-    comb_sym_run = runner.run(
-        comb_sym_cmd, cwd=home_dir, timeout_seconds=min(timeout_seconds, 120)
-    )
-    if comb_sym_run.status != "completed":
-        items_err = []
-        try:
-            items_err = parse_cbmc_json(comb_sym_run.stdout, "combined symbol scan")
-        except AssuranceError:
-            pass
-        detail = (
-            extract_error_messages(items_err)
-            or (comb_sym_run.stderr or comb_sym_run.stdout)[-1000:].strip()
-        )
-        raise AssuranceError(f"CBMC symbol link failed for {obligation['id']}: {detail}")
+    max_workers = bounded_worker_count(worker_budget, len(entry_list), per_worker_mb=4096)
 
-    comb_items = parse_cbmc_json(comb_sym_run.stdout, "combined symbol scan")
-    comb_funcs = [
-        fn
-        for item in comb_items
-        for fn in (item.get("functions", []) if isinstance(item.get("functions"), list) else [])
-        if isinstance(fn, dict) and not fn.get("isInternal", False)
-    ]
-    comb_defined = {str(fn["name"]) for fn in comb_funcs if fn.get("isBodyAvailable")}
-    comb_missing = sorted(
-        str(fn["name"])
-        for fn in comb_funcs
-        if not fn.get("isBodyAvailable") and not _is_allowed_bodyless(str(fn["name"]))
-    )
-    if entry not in comb_defined:
-        raise AssuranceError(
-            f"CBMC harness entry function '{entry}' has no body in {cbmc_cfg['harness']}"
+    def _scan_entry_symbols(item: tuple[int, str]) -> tuple[str, set[str], set[str]]:
+        idx, ep = item
+        ep_home = home_dir / f"sym_{idx}" if multi_entry else home_dir
+        ep_runner = (
+            ProcessRunner(ep_home, extra_path_dirs=[cbmc_exe.parent, cc_exe.parent])
+            if multi_entry
+            else runner
         )
+        cmd = [
+            str(cbmc_exe),
+            "--arch",
+            cbmc_arch,
+            *define_flags,
+            *include_flags,
+            "--function",
+            ep,
+            "--drop-unused-functions",
+            "--list-goto-functions",
+            "--json-ui",
+            *[str(p) for p in source_paths],
+            str(harness_path),
+        ]
+        sym_run = ep_runner.run(cmd, cwd=ep_home, timeout_seconds=min(timeout_seconds, 120))
+        if sym_run.status != "completed":
+            items_err = []
+            try:
+                items_err = parse_cbmc_json(sym_run.stdout, "combined symbol scan")
+            except AssuranceError:
+                pass
+            detail = (
+                extract_error_messages(items_err)
+                or (sym_run.stderr or sym_run.stdout)[-1000:].strip()
+            )
+            raise AssuranceError(f"CBMC symbol link failed for {obligation['id']} ({ep}): {detail}")
+        c_items = parse_cbmc_json(sym_run.stdout, "combined symbol scan")
+        c_funcs = [
+            fn
+            for it in c_items
+            for fn in (it.get("functions", []) if isinstance(it.get("functions"), list) else [])
+            if isinstance(fn, dict) and not fn.get("isInternal", False)
+        ]
+        ep_def = {str(fn["name"]) for fn in c_funcs if fn.get("isBodyAvailable")}
+        ep_miss = {
+            str(fn["name"])
+            for fn in c_funcs
+            if not fn.get("isBodyAvailable") and not _is_allowed_bodyless(str(fn["name"]))
+        }
+        return ep, ep_def, ep_miss
+
+    comb_defined: set[str] = set()
+    comb_missing_set: set[str] = set()
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        sym_results = list(pool.map(_scan_entry_symbols, enumerate(entry_list)))
+    for ep, ep_def, ep_miss in sym_results:
+        if ep not in ep_def:
+            raise AssuranceError(
+                f"CBMC harness entry function '{ep}' has no body in {cbmc_cfg['harness']}"
+            )
+        comb_defined |= ep_def
+        comb_missing_set |= ep_miss
+    comb_missing = sorted(comb_missing_set)
     if source_paths and not (comb_defined & source_defined):
         raise AssuranceError(
-            f"CBMC entry '{entry}' does not exercise any function from declared implementation sources "
+            f"CBMC entry '{','.join(entry_list)}' does not exercise any function from declared implementation sources "
             f"{source_refs} [fix: call the target C functions from '{entry}', or set sources=[] for a pure spec obligation]"
         )
     if comb_missing:
@@ -720,54 +769,117 @@ def run_cbmc_validation(
             adhoc_stubs.append(sname)
 
     # Step 3: Primary bit-precise safety + postcondition check with --unwinding-assertions
-    base_verify_args = [
-        str(cbmc_exe),
-        "--arch",
-        cbmc_arch,
-        *define_flags,
-        *include_flags,
-        "--function",
-        entry,
-        "--drop-unused-functions",
-        "--unwind",
-        str(unwind),
-        "--unwinding-assertions",
-        "--no-self-loops-to-assumptions",
-        *check_flags,
-    ]
     target_files = [*[str(p) for p in source_paths], str(harness_path)]
-    verify_cmd = [*base_verify_args, "--compact-trace", "--json-ui", *target_files]
-    verify_run = runner.run(
-        verify_cmd,
-        cwd=home_dir,
-        timeout_seconds=timeout_seconds,
-        memory_mb=memory_mb,
-    )
-    if verify_run.returncode != 0 and "[FAF output truncated" in verify_run.stdout:
-        verify_run = runner.run(
-            [*base_verify_args, "--stop-on-fail", "--compact-trace", "--json-ui", *target_files],
-            cwd=home_dir,
+
+    def _build_verify_args(ep: str) -> list[str]:
+        return [
+            str(cbmc_exe),
+            "--arch",
+            cbmc_arch,
+            "--object-bits",
+            cbmc_object_bits(cbmc_arch),
+            "--sat-solver",
+            "cadical",
+            "--slice-formula",
+            *define_flags,
+            *include_flags,
+            "--function",
+            ep,
+            "--drop-unused-functions",
+            "--unwind",
+            str(unwind),
+            *unwindset_flags,
+            "--unwinding-assertions",
+            "--no-self-loops-to-assumptions",
+            *check_flags,
+        ]
+
+    verify_cmd = [*_build_verify_args(entry), "--compact-trace", "--json-ui", *target_files]
+
+    def _run_verify_slice(
+        item: tuple[int, str],
+    ) -> tuple[int, str, Any, list[dict[str, Any]], list[dict[str, Any]], str]:
+        idx, ep = item
+        ep_home = home_dir / f"verify_{idx}" if multi_entry else home_dir
+        ep_runner = (
+            ProcessRunner(ep_home, extra_path_dirs=[cbmc_exe.parent, cc_exe.parent])
+            if multi_entry
+            else runner
+        )
+        b_args = _build_verify_args(ep)
+        v_cmd = [*b_args, "--compact-trace", "--json-ui", *target_files]
+        v_run = ep_runner.run(
+            v_cmd,
+            cwd=ep_home,
             timeout_seconds=timeout_seconds,
-            memory_mb=memory_mb,
+            memory_mb=eff_memory_mb,
         )
-    artifacts = [_write_artifact(out_dir, "verify.json", verify_run.stdout)]
-    if verify_run.status == "timeout":
-        raise AssuranceError(
-            f"CBMC verification timed out after {timeout_seconds}s for {obligation['id']}"
-        )
-    verify_items = parse_cbmc_json(verify_run.stdout, "verification")
-    all_results = [
-        res
-        for item in verify_items
-        for res in (item.get("result", []) if isinstance(item.get("result"), list) else [])
-        if isinstance(res, dict)
-    ]
-    compact_failures = extract_compact_failures(verify_items)
-    if not all_results and not compact_failures:
-        detail = extract_error_messages(verify_items) or verify_run.stderr.strip()
-        raise AssuranceError(
-            f"CBMC produced no verification results for {obligation['id']}: {detail}"
-        )
+        if v_run.returncode != 0 and "[FAF output truncated" in v_run.stdout:
+            v_run = ep_runner.run(
+                [*b_args, "--stop-on-fail", "--compact-trace", "--json-ui", *target_files],
+                cwd=ep_home,
+                timeout_seconds=timeout_seconds,
+                memory_mb=eff_memory_mb,
+            )
+        if v_run.status == "timeout":
+            raise AssuranceError(
+                f"CBMC verification timed out after {timeout_seconds}s for {obligation['id']} (entry '{ep}') "
+                "[fix: split multi-scenario harness into entries = ['scen_a', 'scen_b', ...] in [obligations.cbmc], "
+                "or set per-loop bounds via unwindset = ['fn.0:k', ...] (inspect loop IDs with cbmc --show-loops)]"
+            )
+        if v_run.returncode is not None and (
+            v_run.returncode < 0
+            or "bad_alloc" in v_run.stderr
+            or "out of memory" in v_run.stderr.lower()
+        ):
+            reason = (
+                f"signal {-v_run.returncode}"
+                if v_run.returncode < 0
+                else f"memory limit ({eff_memory_mb} MiB)"
+            )
+            raise AssuranceError(
+                f"CBMC verification terminated by {reason} for {obligation['id']} (entry '{ep}') "
+                "[fix: split harness scenarios via entries = [...] or tighten loop bounds via unwindset]"
+            )
+        v_items = parse_cbmc_json(v_run.stdout, f"verification ({ep})")
+        v_res = [
+            res
+            for it in v_items
+            for res in (it.get("result", []) if isinstance(it.get("result"), list) else [])
+            if isinstance(res, dict)
+        ]
+        v_fail = extract_compact_failures(v_items)
+        v_err_msg = extract_error_messages(v_items)
+        if not v_res and not v_fail:
+            detail = v_err_msg or v_run.stderr.strip()
+            oom_hint = (
+                " [fix: split harness scenarios via entries = [...] or tighten nested loop bounds via "
+                "unwindset = ['fn.0:k', ...] (inspect loop IDs with cbmc --show-loops)]"
+                if "out of memory" in detail.lower() or "bad_alloc" in detail.lower()
+                else ""
+            )
+            raise AssuranceError(
+                f"CBMC produced no verification results for {obligation['id']} (entry '{ep}'): {detail}{oom_hint}"
+            )
+        return idx, ep, v_run, v_res, v_fail, v_err_msg
+
+    v_started = time.monotonic()
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        v_slices = list(pool.map(_run_verify_slice, enumerate(entry_list)))
+    verify_wall_ms = int((time.monotonic() - v_started) * 1000)
+
+    artifacts: list[dict[str, str]] = []
+    all_results: list[dict[str, Any]] = []
+    compact_failures: list[dict[str, Any]] = []
+    any_verify_nonzero = False
+    for idx, ep, v_run, v_res, v_fail, _v_err_msg in v_slices:
+        art_name = f"verify_{idx:02d}_{ep}.json" if multi_entry else "verify.json"
+        artifacts.append(_write_artifact(out_dir, art_name, v_run.stdout))
+        all_results.extend(v_res)
+        compact_failures.extend(v_fail)
+        if v_run.returncode != 0:
+            any_verify_nonzero = True
+    verify_duration_ms = v_slices[0][2].duration_ms if not multi_entry else verify_wall_ms
 
     contract_resolved_set = {
         str(resolve_repo_ref(cref, repo_roots)) for cref in contract_headers_used
@@ -822,7 +934,7 @@ def run_cbmc_validation(
         return {
             "execution": {
                 "outcome": "ok",
-                "verify_duration_ms": verify_run.duration_ms,
+                "verify_duration_ms": verify_duration_ms,
                 "cover_duration_ms": 0,
             },
             "sources": [
@@ -831,7 +943,18 @@ def run_cbmc_validation(
             "evidence": {
                 "mode": "impl-c" if source_paths else "spec-invariant",
                 "entry": entry,
+                **({"entries": entry_list} if multi_entry else {}),
+                **(
+                    {
+                        "partial_slice": True,
+                        "entries_total": len(full_entry_list),
+                        "witnesses_total": len(required_witnesses),
+                    }
+                    if is_partial_slice
+                    else {}
+                ),
                 "unwind": unwind,
+                **({"unwindset": unwindset} if unwindset else {}),
                 "contract_header": contract_header_ref,
                 "disabled_checks": sorted(disabled_checks),
                 "unwinding_assertions": True,
@@ -855,7 +978,17 @@ def run_cbmc_validation(
         }
 
     # status_goal == "verified"
-    if failed_results or verify_run.returncode != 0:
+    if failed_results or any_verify_nonzero:
+        if not failed_results:
+            bad_slices = [
+                f"{ep} (exit {v_run.returncode}: {(v_err_msg or v_run.stderr.strip() or 'interrupted/aborted')[:300]})"
+                for _idx, ep, v_run, _v_res, _v_fail, v_err_msg in v_slices
+                if v_run.returncode != 0
+            ]
+            raise AssuranceError(
+                f"CBMC verification aborted with non-zero exit status for {obligation['id']}: "
+                + "; ".join(bad_slices)
+            )
         first = compact_failures[0] if compact_failures else {}
         loc_str = f"{first.get('file')}:{first.get('line')}" if first else "unknown"
         trace_preview = ", ".join(
@@ -867,42 +1000,80 @@ def run_cbmc_validation(
             + (f" | trace: {trace_preview}" if trace_preview else "")
         )
 
-    # Step 4: Single-Pass Non-Vacuity + Partitioned Contract Witness Gate (--cover assertion)
-    cover_cmd = [
-        str(cbmc_exe),
-        "--arch",
-        cbmc_arch,
-        *define_flags,
-        *include_flags,
-        "--function",
-        entry,
-        "--drop-unused-functions",
-        "--unwind",
-        str(unwind),
-        "--cover",
-        "assertion",
-        "--json-ui",
-        *[str(p) for p in source_paths],
-        str(harness_path),
-    ]
-    cover_run = runner.run(
-        cover_cmd,
-        cwd=home_dir,
-        timeout_seconds=timeout_seconds,
-        memory_mb=memory_mb,
-    )
-    artifacts.append(_write_artifact(out_dir, "cover.json", cover_run.stdout))
-    if cover_run.status != "completed":
-        raise AssuranceError(
-            f"CBMC reachability check (--cover assertion) failed for {obligation['id']}"
+    # Step 4: Non-Vacuity + Partitioned Contract Witness Gate (--cover assertion)
+    def _run_cover_slice(item: tuple[int, str]) -> tuple[int, str, Any, list[dict[str, Any]]]:
+        idx, ep = item
+        ep_home = home_dir / f"cover_{idx}" if multi_entry else home_dir
+        ep_runner = (
+            ProcessRunner(ep_home, extra_path_dirs=[cbmc_exe.parent, cc_exe.parent])
+            if multi_entry
+            else runner
         )
-    cover_items = parse_cbmc_json(cover_run.stdout, "coverage")
-    goals = [
-        g
-        for item in cover_items
-        for g in (item.get("goals", []) if isinstance(item.get("goals"), list) else [])
-        if isinstance(g, dict)
-    ]
+        c_cmd = [
+            str(cbmc_exe),
+            "--arch",
+            cbmc_arch,
+            "--object-bits",
+            cbmc_object_bits(cbmc_arch),
+            "--sat-solver",
+            "cadical",
+            *define_flags,
+            *include_flags,
+            "--function",
+            ep,
+            "--drop-unused-functions",
+            "--unwind",
+            str(unwind),
+            *unwindset_flags,
+            "--cover",
+            "assertion",
+            "--json-ui",
+            *target_files,
+        ]
+        c_run = ep_runner.run(
+            c_cmd,
+            cwd=ep_home,
+            timeout_seconds=timeout_seconds,
+            memory_mb=eff_memory_mb,
+        )
+        if c_run.status != "completed":
+            raise AssuranceError(
+                f"CBMC reachability check (--cover assertion) failed for {obligation['id']} (entry '{ep}')"
+            )
+        c_items = parse_cbmc_json(c_run.stdout, f"coverage ({ep})")
+        ep_goals = [
+            g
+            for it in c_items
+            for g in (it.get("goals", []) if isinstance(it.get("goals"), list) else [])
+            if isinstance(g, dict)
+        ]
+        return idx, ep, c_run, ep_goals
+
+    c_started = time.monotonic()
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        c_slices = list(pool.map(_run_cover_slice, enumerate(entry_list)))
+    cover_wall_ms = int((time.monotonic() - c_started) * 1000)
+
+    goals: list[dict[str, Any]] = []
+    for idx, ep, c_run, ep_goals in c_slices:
+        art_name = f"cover_{idx:02d}_{ep}.json" if multi_entry else "cover.json"
+        artifacts.append(_write_artifact(out_dir, art_name, c_run.stdout))
+        ep_assert_sat = [
+            g
+            for g in ep_goals
+            if isinstance(g.get("sourceLocation"), dict)
+            and g["sourceLocation"].get("file") in allowed_assert_files
+            and g["sourceLocation"].get("function") not in declared_stubs
+            and str(g.get("description", "")).startswith(("assertion ", "faf_check:"))
+            and g.get("status") == "satisfied"
+        ]
+        if multi_entry and not ep_assert_sat:
+            raise AssuranceError(
+                f"CBMC non-vacuity check failed for {obligation['id']}: entry slice '{ep}' satisfied zero postcondition assertions "
+                "[fix: ensure each entry in 'entries' calls a contract check with satisfiable preconditions]"
+            )
+        goals.extend(ep_goals)
+    cover_duration_ms = c_slices[0][2].duration_ms if not multi_entry else cover_wall_ms
 
     non_stub_goals = [
         g
@@ -923,39 +1094,53 @@ def run_cbmc_validation(
         if str(g.get("description", "")).startswith("faf_witness:")
     ]
 
-    unreachable = [
-        {
-            "goal": g.get("goal"),
-            "function": g.get("sourceLocation", {}).get("function"),
-            "line": g.get("sourceLocation", {}).get("line"),
-            "description": g.get("description"),
-        }
-        for g in assert_goals
-        if g.get("status") != "satisfied"
-    ]
-    if not assert_goals or unreachable:
+    assert_site_status: dict[tuple[Any, Any, Any, Any], bool] = {}
+    assert_site_meta: dict[tuple[Any, Any, Any, Any], dict[str, Any]] = {}
+    for g in assert_goals:
+        sl = g.get("sourceLocation", {})
+        key = (sl.get("file"), sl.get("function"), sl.get("line"), g.get("description"))
+        sat = g.get("status") == "satisfied"
+        assert_site_status[key] = assert_site_status.get(key, False) or sat
+        assert_site_meta.setdefault(
+            key,
+            {
+                "goal": g.get("goal"),
+                "function": sl.get("function"),
+                "line": sl.get("line"),
+                "description": g.get("description"),
+            },
+        )
+
+    unreachable = [meta for key, meta in assert_site_meta.items() if not assert_site_status[key]]
+    if not assert_goals or (unreachable and not is_partial_slice):
         raise AssuranceError(
             f"CBMC non-vacuity check failed for {obligation['id']}: unreachable assertions: {unreachable} "
             "[fix: check over-constraining __CPROVER_assume / FAF_ASSUME preconditions or dead branches]"
         )
 
     witness_status_by_id: dict[str, list[bool]] = {}
-    dead_witnesses: list[dict[str, Any]] = []
+    witness_meta_by_id: dict[str, dict[str, Any]] = {}
     for wg in witness_goals:
         desc = str(wg.get("description", ""))
         wid = desc[len("faf_witness:") :]
         sat = wg.get("status") == "satisfied"
         witness_status_by_id.setdefault(wid, []).append(sat)
-        if not sat:
-            dead_witnesses.append(
-                {
-                    "witness": wid,
-                    "function": wg.get("sourceLocation", {}).get("function"),
-                    "line": wg.get("sourceLocation", {}).get("line"),
-                }
-            )
+        witness_meta_by_id.setdefault(
+            wid,
+            {
+                "witness": wid,
+                "function": wg.get("sourceLocation", {}).get("function"),
+                "line": wg.get("sourceLocation", {}).get("line"),
+            },
+        )
 
-    if dead_witnesses:
+    dead_witnesses = [
+        witness_meta_by_id[wid]
+        for wid, statuses in witness_status_by_id.items()
+        if not any(statuses)
+    ]
+
+    if dead_witnesses and not is_partial_slice:
         raise AssuranceError(
             f"CBMC contract witness gate failed for {obligation['id']}: unreachable FAF_WITNESS partitions {dead_witnesses} "
             "[fix: ensure the C implementation realizes every contract outcome partition and harness preconditions do not exclude them]"
@@ -964,7 +1149,7 @@ def run_cbmc_validation(
     missing_required = [
         w for w in required_witnesses if not any(witness_status_by_id.get(w, []))
     ]
-    if missing_required:
+    if missing_required and not is_partial_slice:
         raise AssuranceError(
             f"CBMC obligation {obligation['id']} did not satisfy declared contract witnesses {missing_required} "
             f"[fix: invoke FAF_WITNESS(\"<id>\", ...) for each declared partition in '{contract_header_ref or cbmc_cfg['harness']}']"
@@ -974,15 +1159,15 @@ def run_cbmc_validation(
         w for w in required_witnesses if any(witness_status_by_id.get(w, []))
     ]
     for extra_w in sorted(witness_status_by_id):
-        if extra_w not in satisfied_witnesses and all(witness_status_by_id[extra_w]):
+        if extra_w not in satisfied_witnesses and any(witness_status_by_id[extra_w]):
             satisfied_witnesses.append(extra_w)
 
     shutil.rmtree(home_dir, ignore_errors=True)
     return {
         "execution": {
             "outcome": "ok",
-            "verify_duration_ms": verify_run.duration_ms,
-            "cover_duration_ms": cover_run.duration_ms,
+            "verify_duration_ms": verify_duration_ms,
+            "cover_duration_ms": cover_duration_ms,
         },
         "sources": [
             {"ref": k, "sha256": consumed_sources[k]} for k in sorted(consumed_sources)
@@ -991,7 +1176,18 @@ def run_cbmc_validation(
             "command_preview": shlex.join(verify_cmd),
             "mode": "impl-c" if source_paths else "spec-invariant",
             "entry": entry,
+            **({"entries": entry_list} if multi_entry else {}),
+            **(
+                {
+                    "partial_slice": True,
+                    "entries_total": len(full_entry_list),
+                    "witnesses_total": len(required_witnesses),
+                }
+                if is_partial_slice
+                else {}
+            ),
             "unwind": unwind,
+            **({"unwindset": unwindset} if unwindset else {}),
             "contract_header": contract_header_ref,
             "disabled_checks": sorted(disabled_checks),
             "unwinding_assertions": True,
@@ -1027,6 +1223,7 @@ def run_cbmc_receipt(
     modules_model: list[dict[str, Any]] | None = None,
     timeout_seconds: int = 300,
     memory_mb: int | None = None,
+    worker_budget: int = 4,
 ) -> dict[str, Any]:
     validation = run_cbmc_validation(
         obligation,
@@ -1037,6 +1234,7 @@ def run_cbmc_receipt(
         modules_model=modules_model,
         timeout_seconds=timeout_seconds,
         memory_mb=memory_mb,
+        worker_budget=worker_budget,
     )
     payload = {
         "obligation_id": obligation["id"],

@@ -338,6 +338,146 @@ end
         self.assertFalse(proj.problems.ok)
         self.assertIn("bridge_note", "\n".join(proj.problems.errors))
 
+    def test_multi_session_parent_inheritance_and_cycle_detection(self) -> None:
+        child_dir = self.ws.proof / "formal_child"
+        child_dir.mkdir(parents=True, exist_ok=True)
+        (child_dir / "ROOT").write_text(
+            'session Golden_Child = Golden_Tx +\n  theories\n    Child_Proof\n',
+            encoding="utf-8",
+        )
+        (child_dir / "Child_Proof.thy").write_text(
+            "theory Child_Proof\n"
+            "  imports Golden_Tx.Lock_Contract\n"
+            "begin\n"
+            'lemma child_ok: "True" by simp\n'
+            "end\n",
+            encoding="utf-8",
+        )
+        mod_path = self.ws.proof / "assurance" / "modules.toml"
+        mod_path.write_text(
+            mod_path.read_text(encoding="utf-8")
+            + '\n[[modules]]\nid = "child-mod"\ncontracts = []\n'
+            'private = ["proof:formal_child/Child_Proof.thy"]\ndependencies = ["lock"]\n',
+            encoding="utf-8",
+        )
+        obl_path = self.ws.proof / "assurance" / "obligations.toml"
+        orig_obl = obl_path.read_text(encoding="utf-8")
+        obl_path.write_text(
+            orig_obl
+            + '\n[[obligations]]\nid = "OBL-CHILD-F"\nintents = ["INTENT-LOCK-SAFETY"]\n'
+            'module = "child-mod"\ntier = "formal-proof"\nstatus = "verified"\n'
+            'adapter = "isabelle.v1"\nsummary = "child session check"\n'
+            '[obligations.isabelle]\nsession_root = "proof:formal_child"\n'
+            'session = "Golden_Child"\ntheory = "Child_Proof"\ntheorem = "child_ok"\n',
+            encoding="utf-8",
+        )
+        proj = self._load()
+        self.assertTrue(proj.problems.ok, proj.problems.errors)
+
+        # Unfolding an unexported definition across sessions (even session-qualified) is caught statically!
+        (child_dir / "Child_Proof.thy").write_text(
+            "theory Child_Proof\n"
+            "  imports Golden_Tx.Lock_Contract\n"
+            "begin\n"
+            'lemma child_bad: "True" unfolding Golden_Tx.Lock_Contract.lock_acquire_def by simp\n'
+            "end\n",
+            encoding="utf-8",
+        )
+        proj_bad = self._load()
+        self.assertFalse(proj_bad.problems.ok)
+        self.assertIn("unfolds sealed definition", "\n".join(proj_bad.problems.errors))
+
+        # Session inheritance cycle (Golden_Tx -> Golden_Child -> Golden_Tx) is caught!
+        (child_dir / "Child_Proof.thy").write_text(
+            "theory Child_Proof imports Golden_Tx.Lock_Contract begin\n"
+            'lemma child_ok: "True" by simp\nend\n',
+            encoding="utf-8",
+        )
+        (self.ws.proof / "formal" / "ROOT").write_text(
+            'session Golden_Tx = Golden_Child +\n  theories\n    Lock_Contract\n    Tx_Contract\n    Tx_Proof\n',
+            encoding="utf-8",
+        )
+        proj_cyc = self._load()
+        self.assertFalse(proj_cyc.problems.ok)
+        self.assertIn("Isabelle session inheritance cycle", "\n".join(proj_cyc.problems.errors))
+
+    def test_pure_static_observation_helpers_accepted_and_mutating_helpers_rejected(self) -> None:
+        har = self.ws.proof / "harnesses" / "counter_lock_harness.c"
+        orig = har.read_text(encoding="utf-8")
+        # 1. Pure static loop-based index lookup (mutates only local `i`) is accepted inside FAF_CHECK
+        har.write_text(
+            orig
+            + "\nstatic const int g_pool[4] = {10, 20, 30, 40};\n"
+            "static int pool_index_of(const int *p) {\n"
+            "    unsigned int i;\n"
+            "    for (i = 0U; i < 4U; i++) {\n"
+            "        if (p == &g_pool[i]) return (int)i;\n"
+            "    }\n"
+            "    return -1;\n"
+            "}\n"
+            "static void extra_obs(void) {\n"
+            '    FAF_CHECK("pure_obs_ok", pool_index_of(&g_pool[2]) == 2);\n'
+            "}\n",
+            encoding="utf-8",
+        )
+        proj_ok = self._load()
+        self.assertTrue(proj_ok.problems.ok, proj_ok.problems.errors)
+
+        # 2. Mutating a global or pointer target inside a static helper is rejected inside FAF_CHECK
+        har.write_text(
+            orig
+            + "\nstatic int g_mut = 0;\n"
+            "static int sneaky_mutator(void) { g_mut++; return g_mut; }\n"
+            "static void bad_obs(void) {\n"
+            '    FAF_CHECK("impure_obs", sneaky_mutator() > 0);\n'
+            "}\n",
+            encoding="utf-8",
+        )
+        proj_bad = self._load()
+        self.assertFalse(proj_bad.problems.ok)
+        self.assertIn("sneaky_mutator", "\n".join(proj_bad.problems.errors))
+
+    def test_target_obligation_scoping_isolates_unrelated_mid_edit_artifacts(self) -> None:
+        # Break private Isabelle theory with `sorry` AND break tx_mgr_harness.c with an impure assertion call
+        tx_proof = self.ws.proof / "formal" / "Tx_Proof.thy"
+        tx_proof.write_text(
+            "theory Tx_Proof imports Tx_Contract begin\n"
+            'theorem tx_preserves_clean_release: "tx_preserves_clean_release_spec" sorry\n'
+            "end\n",
+            encoding="utf-8",
+        )
+        tx_har = self.ws.proof / "harnesses" / "tx_mgr_harness.c"
+        tx_har.write_text(
+            tx_har.read_text(encoding="utf-8")
+            + '\nstatic int g_c; static int bump(void) { g_c = 1; return 0; }\n'
+            'void broken_fn(void) { FAF_CHECK("bad", bump() == 0); }\n',
+            encoding="utf-8",
+        )
+        # Global faf check (`target_obligation=None`) must reject both
+        full_proj = AssuranceProject(self.ws.proof, {"proof": self.ws.proof, "impl": self.ws.impl})
+        self.assertFalse(full_proj.problems.ok)
+        self.assertTrue(any("sorry" in e for e in full_proj.problems.errors))
+        self.assertTrue(any("bump" in e for e in full_proj.problems.errors))
+
+        # Targeted run of OBL-LOCK-BOUNDED-C must pass with non-blocking deferred warnings!
+        scoped_c = AssuranceProject(
+            self.ws.proof,
+            {"proof": self.ws.proof, "impl": self.ws.impl},
+            target_obligation="OBL-LOCK-BOUNDED-C",
+        )
+        self.assertTrue(scoped_c.problems.ok, scoped_c.problems.errors)
+        self.assertTrue(any("deferred outside OBL-LOCK-BOUNDED-C" in w for w in scoped_c.problems.warnings))
+
+        # Targeted run of OBL-TX-FORMAL must still reject its own `sorry`, while deferring tx_mgr_harness.c
+        scoped_isa = AssuranceProject(
+            self.ws.proof,
+            {"proof": self.ws.proof, "impl": self.ws.impl},
+            target_obligation="OBL-TX-FORMAL",
+        )
+        self.assertFalse(scoped_isa.problems.ok)
+        self.assertTrue(any("sorry" in e for e in scoped_isa.problems.errors))
+        self.assertFalse(any("bump" in e for e in scoped_isa.problems.errors))
+
 
 if __name__ == "__main__":
     unittest.main()

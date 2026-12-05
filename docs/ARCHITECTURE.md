@@ -21,14 +21,14 @@
 ## 3. 验证后端执行管线
 
 ### `cbmc.v1`
-1. **预处理闭包、契约展开复核与前置类型检查**：通过 `cc -M` 收集全部传递头文件并复核模块依赖封口；通过 `cc -E` 验证契约头展开后无循环且无自桩假设；运行 `cc -fsyntax-only`（开启 `-Werror=int-conversion`、`-Werror=incompatible-pointer-types` 及被测 `.c` 上的 `-Werror=implicit-function-declaration`）快速捕获硬件垫片或桩原型的指针/整数错配；拦截被测 `.c` 中的假设与非纯函数嵌套断言。
+1. **预处理闭包、契约展开复核与前置类型检查**：通过 `cc -M` 收集全部传递头文件并复核模块依赖封口；通过 `cc -E` 验证契约头展开后无循环且无自桩假设；运行 `cc -fsyntax-only`（开启 `-Werror=int-conversion`、`-Werror=incompatible-pointer-types` 及被测 `.c` 上的 `-Werror=implicit-function-declaration`）快速捕获硬件垫片或桩原型的指针/整数错配；拦截被测 `.c` 中的假设与带副作用的非纯嵌套调用（自动放行无副作用纯观测 `static` 辅助函数）。
 2. **符号防覆盖与桩溯源审计**：禁止 Harness 重定义被测 `.c` 外部符号，禁止未声明的无体外部函数，并按符号定义位置将外部桩自动划分为受控契约桩（`contract_stubs`）与局部手写桩（`adhoc_stubs`）。
-3. **位精确检查与契约锚点强制**：默认开启 `bounds`、`pointer`、`signed-overflow`、`unsigned-overflow`、`div-by-zero` 五项检查及 `--unwinding-assertions`、`--no-self-loops-to-assumptions`；绑定 `contract_header` 的义务必须实际执行来自该契约头的后置断言。
-4. **单趟非空洞可达性与结果分区见证门禁（`--cover assertion`）**：同时检验全部非桩后置断言可达性以及 `witnesses` 中声明的每一个 `FAF_WITNESS` 结果分区可达性。
+3. **多入口并行分片、按循环精准限界与位精确检查**：支持 `entries = [...]` 多场景入口分片（每片独立 `--function <ep> --drop-unused-functions --sat-solver cadical --slice-formula`，开发期支持 `faf run --obligation <ID> --entry <ep>` 单片增量调优与单义务隔离检查）及 `unwindset` 按循环精准设界；默认全开 `bounds`、`pointer`、`signed-overflow`、`unsigned-overflow`、`div-by-zero` 及 `--unwinding-assertions`、`--no-self-loops-to-assumptions`，强制执行 `contract_header` 后置断言。
+4. **非空洞可达性与结果分区见证聚合门禁（`--cover assertion`）**：跨全部分片聚合检验非桩后置断言可达性以及 `witnesses` 中声明的每一个 `FAF_WITNESS` 结果分区可达性。
 
 ### `isabelle.v1`（固定面向 `Isabelle2025-2`）
-校验工具链版本为 `Isabelle2025-2`，在 `quick_and_dirty=false`、`skip_proofs=false` 下完成会话构建（单次 `faf run` / `faf release` 内的多条 Isabelle 义务共享同一临时隔离会话堆目录，避免重复构建基础会话），随后运行内核 ML 审计：
+校验工具链版本为 `Isabelle2025-2`，支持同仓多独立 `session_root` 子会话及父子会话 `ROOT` 继承（自动校验无环继承并传递 `-d` 会话目录）；在 `quick_and_dirty=false`、`skip_proofs=false` 下按 `(session_root, session)` 分组单次构建与单趟批量内核 ML 审计（开发态 `faf run` 复用项目级增量会话堆缓存，`faf release` 使用全新隔离目录）：
 1. 剥离 `Logic.unconstrainT` 生成的前导 `OFCLASS` 前提后，结合 `Theory.defs_of`、`Typedef.type_definition`（覆盖 `typedef`、`record`、`datatype`）与纯类型类规则校验零本地新增非定义公理；
 2. 通过 `Thm_Deps.all_oracles` 校验零 oracle；
-3. 通过 `Logic.unvarify_global` 归一化与内核 `Term.aconv` 校验目标定理与 `contract_predicate` $\alpha$-等价；
-4. 沿模块边界作用域遍历 `Thm_Deps` 与内核 `Proofterm` 证明图（递归穿透匿名证明节点与本模块内部辅助引理，在外部依赖模块导出定理处停步，并剥离多事实下标），精确拦截跨模块直接或间接展开未导出定义的行为。
+3. 通过 `Logic.unvarify_global` 归一化与内核 `Term.aconv` / $\beta\eta$ 规约校验目标定理与零参或全称量化带参 `contract_predicate` 等价（拒绝常量特化）；
+4. 沿跨会话与模块边界作用域遍历 `Thm_Deps` 与内核 `Proofterm` 证明图（递归穿透匿名证明节点与本模块内部辅助引理，在外部依赖模块导出定理处停步，并剥离会话前缀与多事实下标），精确拦截跨模块直接或间接展开未导出定义的行为。

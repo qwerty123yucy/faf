@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Repository-local CLI entry point for FAF 8."""
+"""Repository-local CLI entry point for FAF."""
 
 from __future__ import annotations
 

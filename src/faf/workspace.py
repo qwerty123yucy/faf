@@ -81,6 +81,14 @@ def parse_repo_bindings(
 ) -> dict[str, Path]:
     """Resolve repository ID -> local filesystem root without polluting source manifests."""
     bindings: dict[str, Path] = {"proof": project_root.resolve()}
+    if workspace_file is None:
+        for candidate_ws in (
+            project_root.resolve().parent / "faf-workspace.toml",
+            project_root.resolve() / ".git" / "faf-workspace.toml",
+        ):
+            if candidate_ws.is_file():
+                workspace_file = candidate_ws
+                break
     if workspace_file is not None:
         ws_path = workspace_file.resolve()
         doc = load_toml(ws_path, problems, f"workspace {ws_path}")

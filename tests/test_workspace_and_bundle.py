@@ -39,6 +39,15 @@ class WorkspaceAndBundleTests(unittest.TestCase):
         self.assertEqual(states["impl"].commit, self.ws.impl_commit)
         self.assertEqual(states["proof"].commit, self.ws.proof_commit)
 
+        # Parent-directory faf-workspace.toml is auto-discovered when workspace_file is None
+        auto_ws = self.ws.base / "faf-workspace.toml"
+        auto_ws.write_text(ws_toml.read_text(encoding="utf-8"), encoding="utf-8")
+        p_auto = Problems()
+        b_auto = parse_repo_bindings(self.ws.proof, [], None, p_auto)
+        s_auto = inspect_repositories(slots, b_auto, p_auto, require_clean=True)
+        self.assertTrue(p_auto.ok, p_auto.errors)
+        self.assertEqual(s_auto["impl"].commit, self.ws.impl_commit)
+
     def test_dirty_repository_rejected_when_require_clean(self) -> None:
         (self.ws.impl / "untracked.c").write_text("int x;\n", encoding="utf-8")
         problems = Problems()
@@ -64,7 +73,7 @@ class WorkspaceAndBundleTests(unittest.TestCase):
         states = inspect_repositories(slots, bindings, problems, require_clean=False)
         self.assertTrue(problems.ok, problems.errors)
 
-        with tempfile.TemporaryDirectory(prefix="faf8-mat-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="faf-mat-") as tmp:
             roots = materialize_needed_repositories(states, {"impl"}, Path(tmp) / "snap")
             self.assertEqual((roots["impl"] / "src" / "counter_lock.c").read_bytes(), original_bytes)
             self.assertFalse((roots["impl"] / "ignored_local.txt").exists())
@@ -76,6 +85,71 @@ class WorkspaceAndBundleTests(unittest.TestCase):
             p2 = Problems()
             self.assertIsNone(verify_envelope(bad, "faf.release", "test", p2))
             self.assertFalse(p2.ok)
+
+    def test_cbmc_receipt_symmetry_and_audit_unwindset(self) -> None:
+        from faf.audit import build_audit_report, format_audit_markdown
+        from faf.bundle import _verify_cbmc_evidence
+        from faf.model import AssuranceProject
+
+        obl_toml = self.ws.proof / "assurance" / "obligations.toml"
+        obl_toml.write_text(
+            obl_toml.read_text(encoding="utf-8").replace(
+                "unwind = 2",
+                'unwind = 2\nunwindset = ["loop_a.0:4"]',
+                1,
+            ),
+            encoding="utf-8",
+        )
+        proj = AssuranceProject(self.ws.proof, {"proof": self.ws.proof, "impl": self.ws.impl})
+        self.assertTrue(proj.problems.ok, proj.problems.errors)
+        rep = build_audit_report(proj)
+        self.assertEqual(rep["cbmc_obligations"][0]["unwindset"], ["loop_a.0:4"])
+        md = format_audit_markdown(rep)
+        self.assertIn("unwind=2 (unwindset=loop_a.0:4)", md)
+
+        obl_dict = {
+            "status": "verified",
+            "cbmc": {
+                "entry": "scen_a",
+                "unwind": 2,
+                "unwindset": ["loop_a.0:4"],
+                "contract_header": "proof:contracts/lock_contract.h",
+                "witnesses": ["ok"],
+            },
+        }
+        base_ev = {
+            "entry": "scen_a",
+            "unwind": 2,
+            "unwindset": ["loop_a.0:4"],
+            "contract_header": "proof:contracts/lock_contract.h",
+            "disabled_checks": [],
+            "missing_body_functions": [],
+            "undeclared_stubs": [],
+            "overridden_source_functions": [],
+            "active_stubs": [],
+            "contract_stubs": [],
+            "adhoc_stubs": [],
+            "unwinding_assertions": True,
+            "properties_total": 4,
+            "properties_failed": 0,
+            "entry_assertions_total": 2,
+            "contract_header_assertions": 2,
+            "unreachable_entry_assertions": [],
+            "witnesses_satisfied": ["ok"],
+        }
+        p_ok = Problems()
+        _verify_cbmc_evidence("OBL-1", obl_dict, dict(base_ev), p_ok)
+        self.assertTrue(p_ok.ok, p_ok.errors)
+
+        for bad_patch, expected_sub in (
+            ({"partial_slice": True}, "partial --entry slice"),
+            ({"entries": ["scen_a", "scen_b"]}, "entries list mismatch"),
+            ({"unwindset": []}, "unwindset mismatch"),
+        ):
+            p_bad = Problems()
+            _verify_cbmc_evidence("OBL-1", obl_dict, {**base_ev, **bad_patch}, p_bad)
+            self.assertFalse(p_bad.ok)
+            self.assertTrue(any(expected_sub in e for e in p_bad.errors), p_bad.errors)
 
 
 if __name__ == "__main__":

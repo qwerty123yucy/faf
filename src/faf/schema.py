@@ -16,6 +16,7 @@ ISABELLE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_.'-]*\Z")
 QUALIFIED_FACT = re.compile(r"[A-Za-z][A-Za-z0-9_.'-]*\.[A-Za-z][A-Za-z0-9_.'-]*\Z")
 C_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 DEFINE_TOKEN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:=[^\s]+)?\Z")
+UNWINDSET_TOKEN = re.compile(r"[A-Za-z0-9_.:$-]+:[0-9]+\Z")
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 GIT_REVISION = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 

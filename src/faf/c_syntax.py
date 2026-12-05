@@ -364,6 +364,217 @@ def check_preprocessed_contract_slice(
     return errors
 
 
+_ASSIGN_OP_RE = re.compile(r"(?<![=!<>+\-*/%&|^])(?:[+\-*/%&|^]|<<|>>)?=(?!=)")
+_INCDEC_OP_RE = re.compile(r"\+\+|--")
+_TYPE_MODIFIERS = {
+    "const",
+    "signed",
+    "unsigned",
+    "short",
+    "long",
+    "struct",
+    "union",
+    "enum",
+}
+_NON_DECL_KEYWORDS = C_KEYWORDS | {
+    "case",
+    "default",
+    "break",
+    "continue",
+    "goto",
+    "static",
+    "extern",
+    "typedef",
+}
+
+
+def _extract_local_vars(args_str: str, body_clean: str) -> set[str]:
+    """Extract value/pointer parameter names and non-static local variable names in a C function."""
+    locals_set: set[str] = set()
+    for raw_param in args_str.split(","):
+        p_no_arr = re.sub(r"\[[^\]]*\]", " ", raw_param).strip()
+        if not p_no_arr or p_no_arr in {"void", "..."}:
+            continue
+        idents = re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", p_no_arr)
+        if idents and idents[-1] not in C_KEYWORDS:
+            locals_set.add(idents[-1])
+
+    # Scan simple local declarations (e.g., `u32 i;`, `const struct dlist *cur = ...;`, `for (int i = 0; ...)`)
+    decl_stmt_re = re.compile(
+        r"(?:^|[;{}])\s*([A-Za-z_][A-Za-z0-9_\s\*]*?)\s*;|\bfor\s*\(\s*([A-Za-z_][A-Za-z0-9_\s\*=]*?)\s*;"
+    )
+    for m in decl_stmt_re.finditer(body_clean):
+        chunk = (m.group(1) or m.group(2) or "").strip()
+        if not chunk:
+            continue
+        # Strip optional `= initializer` for declaration analysis
+        lhs_decl = chunk.split("=", 1)[0].strip()
+        tokens = re.findall(r"[A-Za-z_][A-Za-z0-9_]*|\*", lhs_decl)
+        if len(tokens) < 2:
+            continue
+        if any(t in _NON_DECL_KEYWORDS for t in tokens):
+            continue
+        # Must begin with a type token (not followed immediately by binary `*` on an existing local)
+        first_ident = tokens[0]
+        if first_ident in locals_set:
+            continue
+        # Extract declared variable identifier(s) across comma-separated declarators
+        for part in chunk.split(","):
+            part_lhs = re.sub(r"\[[^\]]*\]", " ", part.split("=", 1)[0]).strip()
+            p_idents = [
+                t
+                for t in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", part_lhs)
+                if t not in _TYPE_MODIFIERS and t not in C_KEYWORDS
+            ]
+            if p_idents:
+                # In the first declarator, require at least type + varname
+                if part is chunk.split(",")[0] and len(p_idents) < 2:
+                    continue
+                locals_set.add(p_idents[-1])
+    return locals_set
+
+
+def _is_pure_static_body(args_str: str, body_clean: str) -> tuple[bool, set[str]]:
+    """Verify a static helper body has zero assertions/assumes/asm and mutates only its own locals."""
+    if (
+        ASSERT_LIKE_CALL_RE.search(body_clean)
+        or ASSUME_CALL_RE.search(body_clean)
+        or re.search(r"\b(?:asm|__asm__|__asm|volatile)\b", body_clean)
+    ):
+        return False, set()
+
+    local_vars = _extract_local_vars(args_str, body_clean)
+
+    # Every ++ / -- must target a bare local variable (never *p, p->f, s.f, arr[i], or a global)
+    for m in _INCDEC_OP_RE.finditer(body_clean):
+        op_start, op_end = m.start(), m.end()
+        before = body_clean[:op_start].rstrip()
+        after = body_clean[op_end:].lstrip()
+        post_m = re.search(r"(?<![.\w>\]\*])\b([A-Za-z_][A-Za-z0-9_]*)\Z", before)
+        pre_m = re.match(r"\b([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*(?:\[|\.|->))", after)
+        target = post_m.group(1) if post_m else (pre_m.group(1) if pre_m else None)
+        if target is None or target not in local_vars:
+            return False, set()
+
+    # Every = / op= must either initialize a local declaration or assign to a bare local variable
+    for m in _ASSIGN_OP_RE.finditer(body_clean):
+        eq_pos = m.start()
+        # Find start of enclosing clause/statement
+        clause_start = max(
+            body_clean.rfind(";", 0, eq_pos),
+            body_clean.rfind("{", 0, eq_pos),
+            body_clean.rfind("}", 0, eq_pos),
+            body_clean.rfind("(", 0, eq_pos),
+            -1,
+        ) + 1
+        lhs = body_clean[clause_start:eq_pos].strip()
+        if not lhs or any(ch in lhs for ch in ("[", "]", ".", "->")):
+            return False, set()
+        lhs_tokens = re.findall(r"[A-Za-z_][A-Za-z0-9_]*|\*", lhs)
+        if not lhs_tokens or lhs_tokens[-1] == "*":
+            return False, set()
+        target_var = lhs_tokens[-1]
+        if target_var not in local_vars:
+            return False, set()
+        # Reject pointer dereference assignment `*p = ...` (single `*` + var without leading type token)
+        non_star = [t for t in lhs_tokens if t != "*"]
+        if "*" in lhs_tokens and len(non_star) < 2:
+            return False, set()
+
+    callees = {
+        cm.group(1)
+        for cm in IDENT_CALL_RE.finditer(body_clean)
+        if cm.group(1) not in C_KEYWORDS
+    }
+    return True, callees
+
+
+def extract_pure_static_functions(
+    path: Path,
+    base_allowed_pure: set[str] | None = None,
+    excluded_functions: set[str] | None = None,
+) -> set[str]:
+    """Return side-effect-free static non-void helper functions defined in `path`."""
+    try:
+        source = path.read_text(encoding="utf-8")
+    except OSError:
+        return set()
+    cleaned_raw = strip_c_comments_and_strings(source)
+    guard_map = _stub_guard_ranges_map(cleaned_raw)
+    cleaned = _mask_preprocessor_defines(cleaned_raw)
+    excluded = excluded_functions or set()
+    pure_set = set(base_allowed_pure or set()) | SAFE_ASSERT_OPERATORS
+
+    candidates: dict[str, set[str]] = {}
+    idx = 0
+    prev_end = 0
+    while idx < len(cleaned):
+        m = FUNC_DEF_HEAD_RE.search(cleaned, idx)
+        if m is None:
+            break
+        fn_name = m.group(1)
+        if fn_name in C_KEYWORDS:
+            idx = m.end()
+            continue
+        args_res = _extract_balanced_parens(cleaned, m.end() - 1)
+        if args_res is None:
+            idx = m.end()
+            continue
+        args_str, after_args = args_res
+        probe = after_args
+        while True:
+            ws = re.match(r"\s*", cleaned[probe:])
+            probe += ws.end() if ws else 0
+            if cleaned.startswith("__attribute__", probe):
+                p_open = cleaned.find("(", probe)
+                if p_open != -1:
+                    attr_res = _extract_balanced_parens(cleaned, p_open)
+                    if attr_res is not None:
+                        _, probe = attr_res
+                        continue
+            break
+        if probe >= len(cleaned) or cleaned[probe] != "{":
+            semi = cleaned.find(";", after_args)
+            prev_end = (semi + 1) if semi != -1 and semi < probe + 32 else after_args
+            idx = after_args
+            continue
+        body_res = _extract_balanced_braces(cleaned, probe)
+        if body_res is None:
+            idx = probe + 1
+            continue
+        body_clean, body_end = body_res
+        decl_prefix = cleaned[prev_end : m.start()]
+        lineno = _line_of_offset(cleaned, m.start())
+        prev_end = body_end
+        idx = body_end
+
+        if fn_name in excluded or lineno in guard_map:
+            continue
+        if not re.search(r"\bstatic\b", decl_prefix):
+            continue
+        ret_tokens = [
+            t
+            for t in re.findall(r"[A-Za-z_][A-Za-z0-9_]*|\*", decl_prefix.rsplit(";", 1)[-1])
+            if t not in {"static", "inline", "__inline", "__inline__", "const"}
+        ]
+        if ret_tokens == ["void"]:
+            continue
+        ok, callees = _is_pure_static_body(args_str, body_clean)
+        if ok:
+            candidates[fn_name] = callees
+
+    changed = True
+    discovered: set[str] = set()
+    while changed:
+        changed = False
+        for fn_name, callees in list(candidates.items()):
+            if callees <= (pure_set | discovered | {fn_name}):
+                discovered.add(fn_name)
+                del candidates[fn_name]
+                changed = True
+    return discovered
+
+
 def find_calls_in_harness_assertions(
     path: Path,
     excluded_functions: set[str] | None = None,
@@ -372,7 +583,11 @@ def find_calls_in_harness_assertions(
 ) -> list[tuple[int, str, str, str]]:
     """Detect side-effecting function calls nested inside assert / __CPROVER_assert / FAF_CHECK / FAF_WITNESS."""
     excluded = excluded_functions or set()
-    pure_allowed = (allowed_pure_callees or set()) | SAFE_ASSERT_OPERATORS
+    base_pure = (allowed_pure_callees or set()) | SAFE_ASSERT_OPERATORS
+    local_pure = extract_pure_static_functions(
+        path, base_allowed_pure=base_pure, excluded_functions=excluded
+    )
+    pure_allowed = base_pure | local_pure
     try:
         source = path.read_text(encoding="utf-8")
     except OSError:
@@ -439,7 +654,7 @@ def find_calls_in_harness_assertions(
 
 
 def extract_inline_function_names(path: Path) -> set[str]:
-    """Return static inline pure helper names defined in a governed C contract header."""
+    """Return static / static inline pure helper names defined in a governed C contract header."""
     try:
         source = path.read_text(encoding="utf-8")
     except OSError:
@@ -449,7 +664,9 @@ def extract_inline_function_names(path: Path) -> set[str]:
     cleaned = _mask_preprocessor_defines(cleaned_raw)
     names: set[str] = set()
     for m in re.finditer(
-        r"\bstatic\s+inline\b[^{;]*?\b([A-Za-z_][A-Za-z0-9_]*)\s*\(", cleaned, re.DOTALL
+        r"\b(?:static(?:\s+inline)?|inline\s+static)\b[^{;]*?\b([A-Za-z_][A-Za-z0-9_]*)\s*\(",
+        cleaned,
+        re.DOTALL,
     ):
         lineno = _line_of_offset(cleaned, m.start())
         if lineno not in guard_map:

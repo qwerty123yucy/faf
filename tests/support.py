@@ -1,4 +1,4 @@
-"""Shared Git repository fixture builders for FAF 8 tests."""
+"""Shared Git repository fixture builders for FAF tests."""
 
 from __future__ import annotations
 
@@ -45,7 +45,7 @@ class GoldenWorkspace:
     """Isolated temporary Git clones of examples/golden/{proof,impl}."""
 
     def __init__(self, *, cbmc_only: bool = False) -> None:
-        self._tmp = tempfile.TemporaryDirectory(prefix="faf8-test-ws-")
+        self._tmp = tempfile.TemporaryDirectory(prefix="faf-test-ws-")
         self.base = Path(self._tmp.name)
         self.proof = self.base / "proof"
         self.impl = self.base / "impl"

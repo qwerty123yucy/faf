@@ -10,7 +10,7 @@ FAF 将需要人类架构师语义把关的契约与妥协边界，同可由 AI 
   - 每条义务的验证目标、被测源码列表（`sources`）、编译宏（`defines`）、契约锚点（`contract_header` 或 `contract_predicate`）、结果分区见证列表（`witnesses`）、C 接地链接（`grounding`）、硬件垫片（`c_shims`）、外部桩声明（`stubs`）、被关闭的检查项（`disable_checks`）以及全部前置假设表达式（`assumptions`）。
 - **派生实现（Derived Realization，不改变 `governed_sha256`）**：
   - 模块内部的等价 C 重构、私有 `Isabelle2025-2` 理论（`private`）、中间引理与证明策略；
-  - 已绑定 `contract_header` 的 CBMC 验证驱动内部机械样板，以及由于 `--unwinding-assertions` 严格失败闭合而不会产生假阳性的循环展开参数 `unwind`。
+  - 已绑定 `contract_header` 的 CBMC 验证驱动内部机械样板、多场景分片入口（`entries`），以及由于 `--unwinding-assertions` 严格失败闭合而不会产生假阳性的循环展开参数（`unwind` 与 `unwindset`）。
 
 修改实现或证明仓库代码需要真实 Git 提交；`faf release` 绑定所有关联仓库干净 Git `commit` 与 `tree` 摘要。若新发布包相对父发布包改变了 `governed_sha256`，必须显式提供 `--governance-note` 说明理由。
 

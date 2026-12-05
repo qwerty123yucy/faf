@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import resource
 import signal
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -13,6 +15,45 @@ from pathlib import Path
 from typing import Mapping, Sequence
 
 from .errors import AssuranceError
+
+_PR_SET_PDEATHSIG = 1
+_LIBC = ctypes.CDLL(None) if sys.platform == "linux" else None
+
+
+def available_cpu_slots() -> int:
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        return max(1, os.cpu_count() or 2)
+
+
+def available_memory_mb() -> int | None:
+    meminfo = Path("/proc/meminfo")
+    if not meminfo.is_file():
+        return None
+    try:
+        for line in meminfo.read_text(encoding="ascii", errors="ignore").splitlines():
+            if line.startswith("MemAvailable:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    return int(parts[1]) // 1024
+    except OSError:
+        return None
+    return None
+
+
+def bounded_worker_count(
+    requested_budget: int,
+    task_count: int = 1,
+    *,
+    per_worker_mb: int = 0,
+) -> int:
+    limit = min(max(1, requested_budget), max(1, task_count), available_cpu_slots())
+    if per_worker_mb > 0:
+        avail = available_memory_mb()
+        if avail is not None:
+            limit = min(limit, max(1, avail // per_worker_mb))
+    return max(1, limit)
 
 
 @dataclass(frozen=True)
@@ -75,6 +116,11 @@ class ProcessRunner:
             raise AssuranceError("timeout_seconds must be >= 1")
 
         def apply_limits() -> None:
+            if _LIBC is not None:
+                try:
+                    _LIBC.prctl(_PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
+                except Exception:
+                    pass
             cpu_limit = timeout_seconds * max(1, cpu_time_multiplier)
             try:
                 resource.setrlimit(resource.RLIMIT_CPU, (cpu_limit, cpu_limit + 5))
@@ -86,8 +132,7 @@ class ProcessRunner:
             except (OSError, ValueError):
                 pass
             if memory_mb is not None and memory_mb > 0:
-                # Optional virtual address ceiling when explicitly configured
-                as_bytes = memory_mb * 8 * 1024 * 1024
+                as_bytes = memory_mb * 1024 * 1024
                 try:
                     _, hard = resource.getrlimit(resource.RLIMIT_AS)
                     if hard == resource.RLIM_INFINITY or as_bytes <= hard:
@@ -138,24 +183,40 @@ class ProcessRunner:
         t_out.start()
         t_err.start()
 
-        try:
-            rc = proc.wait(timeout=timeout_seconds)
-            status = "completed" if rc == 0 else "error"
-        except subprocess.TimeoutExpired:
-            status = "timeout"
-            rc = None
-
-        if proc.poll() is None:
+        def reap_group() -> None:
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
                 pass
-            proc.wait()
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+                proc.wait()
 
-        t_out.join()
-        t_err.join()
-        proc.stdout.close()
-        proc.stderr.close()
+        try:
+            try:
+                rc = proc.wait(timeout=timeout_seconds)
+                if rc == -signal.SIGXCPU:
+                    status = "timeout"
+                else:
+                    status = "completed" if rc == 0 else "error"
+            except subprocess.TimeoutExpired:
+                status = "timeout"
+                rc = None
+                reap_group()
+        finally:
+            reap_group()
+            t_out.join(timeout=2)
+            t_err.join(timeout=2)
+            proc.stdout.close()
+            proc.stderr.close()
 
         stdout = b"".join(out_chunks).decode("utf-8", errors="replace")
         stderr = b"".join(err_chunks).decode("utf-8", errors="replace")

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "faf"
-version = "9.0.0"
+version = "9.1.0"
 description = "Formal Assurance Framework: C-native Assume-Guarantee contracts, stateless refactoring equivalence, and Isabelle2025-2 formal assurance"
 readme = "README.md"
 requires-python = ">=3.11"

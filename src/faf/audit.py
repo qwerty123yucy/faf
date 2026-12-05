@@ -155,10 +155,15 @@ def build_audit_report(
                     "status": obl.status,
                     "attestation": att,
                     "harness": obl.cbmc.harness,
-                    "entry": obl.cbmc.entry,
+                    "entry": (
+                        ",".join(obl.cbmc.entries)
+                        if len(obl.cbmc.entries) > 1
+                        else obl.cbmc.entry
+                    ),
                     "contract_header": obl.cbmc.contract_header,
                     "sources": list(obl.cbmc.sources),
                     "unwind": obl.cbmc.unwind,
+                    "unwindset": list(obl.cbmc.unwindset),
                     "disabled_checks": list(obl.cbmc.disable_checks),
                     "stubs": list(obl.cbmc.stubs),
                     "contract_stubs": c_stubs,
@@ -299,13 +304,18 @@ def format_audit_markdown(report: dict[str, Any]) -> str:
             lines.append(
                 f"- `{item['id']}` [goal={item['status']} | {att_tag} | {item['mode']}] `{item['entry']}` on {target_desc}{anchor_note}"
             )
+            uset_note = (
+                f" (unwindset={','.join(item['unwindset'])})"
+                if item.get("unwindset")
+                else ""
+            )
             chk_note = (
                 f" | DISABLED CHECKS: {', '.join(item['disabled_checks'])}"
                 if item["disabled_checks"]
                 else ""
             )
             lines.append(
-                f"  - unwind={item['unwind']}{chk_note} | contract_stubs({len(item['contract_stubs'])}): {', '.join(item['contract_stubs']) or 'none'} | adhoc_stubs({len(item['adhoc_stubs'])}): {', '.join(item['adhoc_stubs']) or 'none'}"
+                f"  - unwind={item['unwind']}{uset_note}{chk_note} | contract_stubs({len(item['contract_stubs'])}): {', '.join(item['contract_stubs']) or 'none'} | adhoc_stubs({len(item['adhoc_stubs'])}): {', '.join(item['adhoc_stubs']) or 'none'}"
             )
             if item["mode"] == "impl-c":
                 wit_note = (

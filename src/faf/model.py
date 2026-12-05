@@ -32,6 +32,7 @@ from .schema import (
     ISABELLE_NAME,
     LOWER_ID,
     QUALIFIED_FACT,
+    UNWINDSET_TOKEN,
     array,
     check_id,
     check_schema,
@@ -100,6 +101,8 @@ class CbmcSpec:
     disable_checks: tuple[str, ...]
     contract_header: str | None
     witnesses: tuple[str, ...]
+    unwindset: tuple[str, ...] = ()
+    entries: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -112,6 +115,10 @@ class CbmcSpec:
             "stubs": list(self.stubs),
             "witnesses": list(self.witnesses),
         }
+        if len(self.entries) > 1:
+            result["entries"] = list(self.entries)
+        if self.unwindset:
+            result["unwindset"] = list(self.unwindset)
         if self.contract_header is not None:
             result["contract_header"] = self.contract_header
         if self.disable_checks:
@@ -177,6 +184,15 @@ class ObligationSpec:
             result["isabelle"] = self.isabelle.as_dict()
         return result
 
+    def is_runnable_spec(self) -> bool:
+        if self.adapter not in ADAPTERS:
+            return False
+        if self.tier == "bounded-c":
+            return self.adapter == "cbmc.v1" and self.cbmc is not None
+        if self.tier == "formal-proof":
+            return self.adapter == "isabelle.v1" and self.isabelle is not None
+        return False
+
 
 def valid_repo_ref(value: str, repo_ids: set[str]) -> bool:
     if value.count(":") != 1 or "\\" in value:
@@ -237,9 +253,12 @@ class AssuranceProject:
         self,
         root: Path,
         repo_roots: dict[str, Path],
+        *,
+        target_obligation: str | None = None,
     ):
         self.root = root.resolve()
         self.repo_roots = {k: v.resolve() for k, v in repo_roots.items()}
+        self.target_obligation = target_obligation
         self.problems = Problems()
         self.project_id = ""
         self.profile: ProfileSpec | None = None
@@ -251,6 +270,7 @@ class AssuranceProject:
         self.c_file_owner: dict[str, tuple[str, str]] = {}
         self._c_contract_includes: dict[str, tuple[str, ...]] = {}
         self._pure_contract_inlines: set[str] = set()
+        self._deferred_private_thy_problems: list[tuple[str, str, Problems]] = []
         self.intents: dict[str, IntentSpec] = {}
         self.obligations: dict[str, ObligationSpec] = {}
         self.tracked_files: set[str] = set()
@@ -258,6 +278,8 @@ class AssuranceProject:
         self._load_project()
         self._load_modules()
         self._load_obligations()
+        self._resolve_deferred_private_thy_problems()
+        self._validate_module_graph_and_sealing()
         self._check_local_theory_closure()
         self._check_local_c_header_closure()
 
@@ -509,22 +531,26 @@ class AssuranceProject:
                             f"inside assertion '{raw_cond}' [fix: assign return values to local variables first]"
                         )
 
-        self._validate_module_graph_and_sealing()
-
     def _register_theory(self, module_id: str, visibility: str, ref: str, path: Path) -> None:
-        info = parse_theory_file(path, ref, self.problems)
+        defer_private = visibility == "private" and self.target_obligation is not None
+        sink = Problems() if defer_private else self.problems
+        info = parse_theory_file(path, ref, sink)
         if info is None:
+            if defer_private and not sink.ok:
+                self._deferred_private_thy_problems.append((module_id, ref, sink))
             return
         if info.escapes:
-            self.problems.error(
+            sink.error(
                 f"theory {ref} contains prohibited proof escapes: {list(info.escapes)} "
                 "[fix: finish the proof without sorry/oops/admit, or set obligation status='open']"
             )
         if info.prohibited_commands:
-            self.problems.error(
+            sink.error(
                 f"theory {ref} contains prohibited Isabelle commands/axioms: {list(info.prohibited_commands)} "
                 "[fix: replace axiomatization/ML with definitions or locale/contract parameters]"
             )
+        if defer_private and not sink.ok:
+            self._deferred_private_thy_problems.append((module_id, ref, sink))
         if info.name in self.theory_owner:
             prev_mod, _ = self.theory_owner[info.name]
             self.problems.error(
@@ -533,6 +559,43 @@ class AssuranceProject:
             return
         self.theories[info.name] = info
         self.theory_owner[info.name] = (module_id, visibility)
+
+    def _relevant_formal_modules(self) -> set[str] | None:
+        """Return modules whose private Isabelle theories must be strictly valid for target_obligation, or None for all."""
+        if self.target_obligation is None:
+            return None
+        target = self.obligations.get(self.target_obligation)
+        if target is None:
+            return None
+        if target.tier != "formal-proof" or target.isabelle is None:
+            return set()
+        relevant: set[str] = set()
+        stack = [target.module]
+        while stack:
+            cur = stack.pop()
+            if cur in relevant or cur not in self.modules:
+                continue
+            relevant.add(cur)
+            stack.extend(self.modules[cur].dependencies)
+        target_sroot = target.isabelle.session_root
+        for obl in self.obligations.values():
+            if obl.isabelle is not None and obl.isabelle.session_root == target_sroot:
+                relevant.add(obl.module)
+        return relevant
+
+    def _resolve_deferred_private_thy_problems(self) -> None:
+        if not self._deferred_private_thy_problems:
+            return
+        relevant_mods = self._relevant_formal_modules()
+        for mod_id, _ref, prob in self._deferred_private_thy_problems:
+            for w in prob.warnings:
+                self.problems.warning(w)
+            if relevant_mods is None or mod_id in relevant_mods:
+                for e in prob.errors:
+                    self.problems.error(e)
+            else:
+                for e in prob.errors:
+                    self.problems.warning(f"[deferred outside {self.target_obligation}] {e}")
 
     def _resolve_c_include_owner(self, inc_target: str) -> list[tuple[str, str, str]]:
         """Match a #include target against declared module C headers (.h)."""
@@ -618,12 +681,13 @@ class AssuranceProject:
 
         known_names = set(self.theories)
         trusted_ext = set(self.trusted_sessions)
+        local_sessions_set = set(self.isabelle_session_layout()[0])
         for thy_name, info in self.theories.items():
             consumer_mod, consumer_vis = self.theory_owner[thy_name]
             allowed_deps = set(self.modules[consumer_mod].dependencies)
 
             for raw_imp in info.raw_imports:
-                local_matches = resolve_local_import(raw_imp, known_names)
+                local_matches = resolve_local_import(raw_imp, known_names, local_sessions_set)
                 if not local_matches:
                     if not is_base_isabelle_import(raw_imp, trusted_ext):
                         self.problems.error(
@@ -780,7 +844,7 @@ class AssuranceProject:
                 if blocker is not None or reason is not None:
                     self.problems.error(f"{label} with status='verified' must not set blocker or reason")
 
-            if status in {"verified", "refuted"}:
+            if status in {"verified", "refuted"} or adapter is not None:
                 if adapter not in ADAPTERS:
                     self.problems.error(f"{label}.adapter must be one of {sorted(ADAPTERS)}")
                 if tier == "bounded-c" and adapter != "cbmc.v1":
@@ -788,11 +852,15 @@ class AssuranceProject:
                 if tier == "formal-proof" and adapter != "isabelle.v1":
                     self.problems.error(f"{label} with tier='formal-proof' requires adapter='isabelle.v1'")
 
+            is_target = self.target_obligation is None or ident == self.target_obligation
+
             if cbmc_table is not None:
                 if tier != "bounded-c":
                     self.problems.error(f"{label}.cbmc is only valid for tier='bounded-c'")
                 else:
-                    cbmc_spec = self._parse_cbmc_spec(cbmc_table, f"{label}.cbmc", intents, module_id)
+                    cbmc_spec = self._parse_cbmc_spec(
+                        cbmc_table, f"{label}.cbmc", intents, module_id, is_target=is_target
+                    )
             elif status in {"verified", "refuted"} and tier == "bounded-c":
                 self.problems.error(f"{label} requires [obligations.cbmc] configuration")
 
@@ -800,7 +868,9 @@ class AssuranceProject:
                 if tier != "formal-proof":
                     self.problems.error(f"{label}.isabelle is only valid for tier='formal-proof'")
                 else:
-                    isa_spec = self._parse_isabelle_spec(isa_table, f"{label}.isabelle", module_id)
+                    isa_spec = self._parse_isabelle_spec(
+                        isa_table, f"{label}.isabelle", module_id, is_target=is_target
+                    )
             elif status in {"verified", "refuted"} and tier == "formal-proof":
                 self.problems.error(f"{label} requires [obligations.isabelle] configuration")
 
@@ -822,7 +892,53 @@ class AssuranceProject:
                     isabelle=isa_spec,
                 )
 
-        # Cross-validate Isabelle grounding links and C <-> HOL bridge_note symmetry
+        # Cross-validate Isabelle ROOT session DAG, grounding links, and C <-> HOL bridge_note symmetry
+        local_sessions_list, _ = self.isabelle_session_layout()
+        local_sessions_set = set(local_sessions_list)
+        checked_roots: set[tuple[str, str]] = set()
+        session_parents: dict[str, str] = {}
+        for obl in self.obligations.values():
+            if obl.isabelle is None or not obl.isabelle.session_root or not obl.isabelle.session:
+                continue
+            key = (obl.isabelle.session_root, obl.isabelle.session)
+            if key in checked_roots:
+                continue
+            checked_roots.add(key)
+            root_ref = f"{obl.isabelle.session_root}/ROOT"
+            root_file = self.resolve_ref(
+                root_ref, f"obligation '{obl.id}' session_root/ROOT", must_exist=False, track=False
+            )
+            if root_file is not None and root_file.is_file():
+                parent_sess = validate_isabelle_root(
+                    root_file,
+                    obl.isabelle.session,
+                    root_ref,
+                    self.problems,
+                    trusted_sessions=set(self.trusted_sessions),
+                    local_sessions=local_sessions_set,
+                )
+                if parent_sess and parent_sess in local_sessions_set:
+                    session_parents[obl.isabelle.session] = parent_sess
+
+        sess_visiting: set[str] = set()
+        sess_visited: set[str] = set()
+
+        def visit_sess(sname: str, trail: list[str]) -> None:
+            if sname in sess_visiting:
+                self.problems.error("Isabelle session inheritance cycle: " + " -> ".join(trail + [sname]))
+                return
+            if sname in sess_visited:
+                return
+            sess_visiting.add(sname)
+            ps = session_parents.get(sname)
+            if ps:
+                visit_sess(ps, trail + [sname])
+            sess_visiting.remove(sname)
+            sess_visited.add(sname)
+
+        for sname in sorted(session_parents):
+            visit_sess(sname, [])
+
         for oid, obl in self.obligations.items():
             if obl.isabelle is not None:
                 grounded_modules: list[str] = []
@@ -853,17 +969,25 @@ class AssuranceProject:
                         )
 
     def _parse_cbmc_spec(
-        self, doc: dict[str, Any], label: str, intent_ids: list[str], module_id: str
+        self,
+        doc: dict[str, Any],
+        label: str,
+        intent_ids: list[str],
+        module_id: str,
+        *,
+        is_target: bool = True,
     ) -> CbmcSpec:
         unknown(
             doc,
             {
                 "harness",
                 "entry",
+                "entries",
                 "sources",
                 "includes",
                 "defines",
                 "unwind",
+                "unwindset",
                 "stubs",
                 "disable_checks",
                 "contract_header",
@@ -877,10 +1001,34 @@ class AssuranceProject:
         if harness:
             if not harness.endswith(".c"):
                 self.problems.error(f"{label}.harness must be a .c file: {harness}")
-            harness_path = self.resolve_ref(harness, f"{label}.harness")
-        entry = text(doc, "entry", label, self.problems)
-        if entry and not C_IDENTIFIER.fullmatch(entry):
-            self.problems.error(f"{label}.entry is not a valid C identifier: {entry}")
+            harness_path = self.resolve_ref(
+                harness, f"{label}.harness", must_exist=is_target
+            )
+            if not is_target and harness_path is not None and not harness_path.is_file():
+                self.problems.warning(
+                    f"[deferred outside {self.target_obligation}] {label}.harness file does not exist: {harness}"
+                )
+        has_entry = "entry" in doc
+        has_entries = "entries" in doc
+        entries_list: list[str] = []
+        entry = ""
+        if has_entry and has_entries:
+            self.problems.error(f"{label} must specify either 'entry' or 'entries', not both")
+        elif has_entries:
+            entries_list = string_list(doc, "entries", label, self.problems, optional=False)
+            seen_ep: set[str] = set()
+            for ep in entries_list:
+                if not C_IDENTIFIER.fullmatch(ep):
+                    self.problems.error(f"{label}.entries contains invalid C identifier: {ep}")
+                if ep in seen_ep:
+                    self.problems.error(f"duplicate entry function in {label}.entries: {ep}")
+                seen_ep.add(ep)
+            entry = entries_list[0] if entries_list else ""
+        else:
+            entry = text(doc, "entry", label, self.problems)
+            if entry and not C_IDENTIFIER.fullmatch(entry):
+                self.problems.error(f"{label}.entry is not a valid C identifier: {entry}")
+            entries_list = [entry] if entry else []
 
         contract_hdr = optional_text(doc, "contract_header", label, self.problems)
         if contract_hdr is not None:
@@ -919,11 +1067,15 @@ class AssuranceProject:
                 set(stubs),
                 allowed_pure_callees=self._pure_contract_inlines,
             ):
-                self.problems.error(
+                msg = (
                     f"{harness}:{lineno}: function '{fn_name}' calls function '{callee}(...)' directly inside "
                     f"assert({raw_cond}) [fix: assign the return value of '{callee}(...)' to a local variable "
                     f"before assert(...) so CBMC --cover assertion can verify reachability]"
                 )
+                if is_target:
+                    self.problems.error(msg)
+                else:
+                    self.problems.warning(f"[deferred outside {self.target_obligation}] {msg}")
 
         sources = string_list(doc, "sources", label, self.problems, optional=True)
         intent_repos = {
@@ -958,6 +1110,17 @@ class AssuranceProject:
         if not 1 <= unwind <= 4096:
             self.problems.error(f"{label}.unwind must be in 1..4096")
 
+        unwindset = string_list(doc, "unwindset", label, self.problems, optional=True)
+        for us in unwindset:
+            if not UNWINDSET_TOKEN.fullmatch(us):
+                self.problems.error(
+                    f"{label}.unwindset entry must be '<loop_id>:<bound>': {us}"
+                )
+            else:
+                bval = int(us.rsplit(":", 1)[1])
+                if not 1 <= bval <= 4096:
+                    self.problems.error(f"{label}.unwindset bound must be in 1..4096: {us}")
+
         disable_checks = string_list(doc, "disable_checks", label, self.problems, optional=True)
         for chk in disable_checks:
             if chk not in CBMC_CHECKS:
@@ -976,10 +1139,17 @@ class AssuranceProject:
             disable_checks=tuple(sorted(disable_checks)),
             contract_header=contract_hdr,
             witnesses=tuple(witnesses),
+            unwindset=tuple(unwindset),
+            entries=tuple(entries_list),
         )
 
     def _parse_isabelle_spec(
-        self, doc: dict[str, Any], label: str, module_id: str
+        self,
+        doc: dict[str, Any],
+        label: str,
+        module_id: str,
+        *,
+        is_target: bool = True,
     ) -> IsabelleSpec:
         unknown(
             doc,
@@ -1004,20 +1174,20 @@ class AssuranceProject:
             )
             if root_dir is not None:
                 root_ref = f"{session_root}/ROOT"
-                root_file = self.resolve_ref(
+                self.resolve_ref(
                     root_ref, f"{label}.session_root/ROOT", must_exist=True, track=True
                 )
-                if root_file is not None and session:
-                    validate_isabelle_root(
-                        root_file,
-                        session,
-                        root_ref,
-                        self.problems,
-                        trusted_sessions=set(self.trusted_sessions),
-                    )
 
         if theory not in self.theories:
-            self.problems.error(f"{label}.theory '{theory}' is not declared in modules.toml")
+            deferred_broken = any(
+                r.endswith((f"/{theory}.thy", f":{theory}.thy"))
+                for _, r, _ in self._deferred_private_thy_problems
+            )
+            msg = f"{label}.theory '{theory}' is not declared in modules.toml"
+            if not is_target and deferred_broken:
+                self.problems.warning(f"[deferred outside {self.target_obligation}] {msg}")
+            else:
+                self.problems.error(msg)
         else:
             owner_mod, _ = self.theory_owner[theory]
             if owner_mod != module_id:
@@ -1025,9 +1195,11 @@ class AssuranceProject:
                     f"{label}.theory '{theory}' belongs to module '{owner_mod}', expected '{module_id}'"
                 )
             if theorem and theorem not in self.theories[theory].declarations:
-                self.problems.error(
-                    f"{label}.theorem '{theorem}' is not declared in theory '{theory}'"
-                )
+                msg = f"{label}.theorem '{theorem}' is not declared in theory '{theory}'"
+                if is_target:
+                    self.problems.error(msg)
+                else:
+                    self.problems.warning(f"[deferred outside {self.target_obligation}] {msg}")
 
         if contract_pred is not None:
             if not QUALIFIED_FACT.fullmatch(contract_pred):
@@ -1075,13 +1247,25 @@ class AssuranceProject:
                 else:
                     discovered[info.name] = path
         declared = set(self.theories)
+        local_sessions_set = set(self.isabelle_session_layout()[0])
         for name, info in self.theories.items():
             for raw_imp in info.raw_imports:
-                matches = resolve_local_import(raw_imp, set(discovered))
+                matches = resolve_local_import(raw_imp, set(discovered), local_sessions_set)
                 if matches and matches[0] not in declared:
                     self.problems.error(
                         f"theory '{name}' imports undeclared local theory '{matches[0]}' ({discovered[matches[0]]})"
                     )
+
+    def isabelle_session_layout(self) -> tuple[list[str], list[str]]:
+        sessions: set[str] = set()
+        roots: set[str] = set()
+        for obl in self.obligations.values():
+            if obl.isabelle is not None:
+                if obl.isabelle.session and ISABELLE_NAME.fullmatch(obl.isabelle.session):
+                    sessions.add(obl.isabelle.session)
+                if obl.isabelle.session_root and ":" in obl.isabelle.session_root:
+                    roots.add(obl.isabelle.session_root)
+        return sorted(sessions), sorted(roots)
 
     def _check_local_c_header_closure(self) -> None:
         proof_root = self.repo_roots.get("proof")
@@ -1317,6 +1501,8 @@ class AssuranceProject:
                 else:
                     cbmc_gov["harness"] = obl.cbmc.harness
                     cbmc_gov["entry"] = obl.cbmc.entry
+                    if len(obl.cbmc.entries) > 1:
+                        cbmc_gov["entries"] = list(obl.cbmc.entries)
                 if obl.cbmc.disable_checks:
                     cbmc_gov["disable_checks"] = list(obl.cbmc.disable_checks)
                 entry["cbmc"] = cbmc_gov
