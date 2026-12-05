@@ -178,6 +178,19 @@ class WorkspaceAndBundleTests(unittest.TestCase):
         rc = main(["check", "--workspace", str(ws_toml)])
         self.assertEqual(rc, 0)
 
+        # Also support impl-only faf-workspace.toml with a unique sibling proof directory
+        ws_toml.write_text(
+            "schema_version = 1\n\n"
+            '[[repositories]]\nid = "impl"\npath = "impl"\n',
+            encoding="utf-8",
+        )
+        proj_impl_only, _ = resolve_workspace_and_project_root(
+            None, ws_toml, cwd=ws_parent
+        )
+        self.assertEqual(proj_impl_only, self.ws.proof.resolve())
+        rc2 = main(["check", "--workspace", str(ws_toml)])
+        self.assertEqual(rc2, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

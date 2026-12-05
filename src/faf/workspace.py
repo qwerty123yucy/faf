@@ -73,7 +73,7 @@ def ref_for_resolved(path: Path, repo_roots: dict[str, Path]) -> str | None:
     return f"{ident}:{resolved.relative_to(root).as_posix()}"
 
 
-def _proof_root_from_workspace(ws_path: Path) -> Path | None:
+def _proof_root_from_workspace(ws_path: Path, *, fallback_cwd: Path | None = None) -> Path | None:
     probs = Problems()
     doc = load_toml(ws_path, probs, f"workspace {ws_path}")
     if not probs.ok or not isinstance(doc, dict):
@@ -86,6 +86,18 @@ def _proof_root_from_workspace(ws_path: Path) -> Path | None:
             raw_path = entry.get("path")
             if isinstance(raw_path, str) and raw_path.strip():
                 return (ws_path.parent / raw_path.strip()).resolve()
+    if fallback_cwd is not None and (fallback_cwd / "assurance" / "project.toml").is_file():
+        return fallback_cwd.resolve()
+    try:
+        candidates = [
+            child.resolve()
+            for child in ws_path.parent.iterdir()
+            if child.is_dir() and (child / "assurance" / "project.toml").is_file()
+        ]
+    except OSError:
+        return None
+    if len(candidates) == 1:
+        return candidates[0]
     return None
 
 
@@ -101,7 +113,7 @@ def resolve_workspace_and_project_root(
     if project_root is not None:
         return project_root.resolve(), ws_resolved
     if ws_resolved is not None and ws_resolved.is_file():
-        inferred = _proof_root_from_workspace(ws_resolved)
+        inferred = _proof_root_from_workspace(ws_resolved, fallback_cwd=base_cwd)
         if inferred is not None:
             return inferred, ws_resolved
         return base_cwd, ws_resolved
@@ -109,7 +121,7 @@ def resolve_workspace_and_project_root(
         return base_cwd, None
     cwd_ws = base_cwd / "faf-workspace.toml"
     if cwd_ws.is_file():
-        inferred = _proof_root_from_workspace(cwd_ws)
+        inferred = _proof_root_from_workspace(cwd_ws, fallback_cwd=base_cwd)
         if inferred is not None:
             return inferred, cwd_ws
         return base_cwd, cwd_ws
