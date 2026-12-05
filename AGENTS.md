@@ -11,7 +11,7 @@
 3. **`faf-c-refactor`（C 封装与差分重构，按需调用）**：仅在需修改 `impl:` C 源码时调用，用 `FAF_PRIV` 封口结构体内部成员、分离纯状态决策与外部副作用，按函数族指定可重复 `--entry` 与 `--unwindset` 运行真实调用 `faf_old_*` 的 `faf equiv`（及经确认的 `intended_diff`）验证行为保持或精确圈定缺陷修复域，禁止触碰 `assurance/` 与 `contracts/`。
 4. **`faf-cbmc-verifier`（CBMC 符号验证）**：在不修改受治理契约的前提下，直接复用 `impl:` 真实业务头文件，按接口细粒度配置 `entries` 与 `unwindset` 编写基于 `nondet_faf_*` 全域符号输入与外部副作用检查的 `harnesses/*_harness.c`，通过 `faf run --adapter cbmc.v1 --obligation <ID> [--entry <slice>]` 跑通验证。
 5. **`faf-isabelle-prover`（`Isabelle2025-2` 形式化验证）**：维护模块密封边界（`contracts` / `private` / `exports`），通过公开导出特征引理而非跨模块展开私有 `_def` 完成证明，通过受管命令 `faf run --adapter isabelle.v1 --obligation <ID>`（自动传递多会话 `-d`、会话堆增量缓存与优雅超时回收）跑通证明与内核审计。
-6. **`faf-auditor`（独立只读审计，仅持 `Read`/`Grep`/`Glob`/`Bash`，无 `Write`/`Edit` 权限）**：每次以独立新实例对照真实源码、契约与 `faf audit` 输出，审查接口完备性、对偶桩分支剪枝、非原子窗口与错误码过约束、控制流尾段覆盖，并在 `/tmp` 副本执行变异充分性核验（Mutation Adequacy Check）检验后置断言判别力；返回 `VERDICT: REJECT` 时由编排器派回对应子 Agent 闭环修正，直至 `VERDICT: PASS`。
+6. **`faf-auditor`（独立只读审计，仅持 `Read`/`Grep`/`Glob`/`Bash`，无 `Write`/`Edit` 权限）**：每次以独立新实例对照真实源码、契约与 `faf audit` 输出，审查接口完备性、对偶桩分支剪枝、非原子窗口与错误码过约束、控制流尾段覆盖，并通过 `mktemp -d` 创建隔离临时副本执行变异充分性核验（Mutation Adequacy Check）检验后置断言判别力；返回 `VERDICT: REJECT` 时由编排器派回对应子 Agent 闭环修正，直至 `VERDICT: PASS`。
 
 （若在无子 Agent 支持的单会话环境中执行，仍须按上述阶段顺序分步推进并逐项自检；清单字段规范与最小样例见 `docs/SCHEMA.md` 与 `examples/golden/`，遇到报错按末尾 `[fix: ...]` 修正。）
 
